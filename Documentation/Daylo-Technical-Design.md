@@ -1,188 +1,365 @@
 # Daylo technical design
 
-Version 2.0 · 23 December 2026 · Status: **draft for your review**
+Version 3.0 · 23 December 2026
 
-The [product specification](Daylo-Specification-v5.2.docx) says **what** Daylo does. This document says **how** we build it and **why**. Nothing has been built yet.
-
-Codes such as G6 or P8 are rules in the specification. "Test 49" is an acceptance test in its section 17.
-
-**The plan in one line:** one TypeScript project, one deployment, one copy of every rule.
+This document defines how Daylo is built. The [product specification](Daylo-Specification-v5.2.docx) defines what it does. Codes such as G6 are rules in the specification, and "test 20" is an acceptance test in its section 17. On technical matters, this document wins.
 
 ## Contents
 
-1. [Decisions](#1-decisions)
-2. [The whole system](#2-the-whole-system)
-3. [One tap, from start to finish](#3-one-tap-from-start-to-finish)
-4. [Folders](#4-folders)
-5. [Rules and types](#5-rules-and-types)
-6. [Server code](#6-server-code)
-7. [Database](#7-database)
-8. [Screens](#8-screens)
-9. [Sign-in and security](#9-sign-in-and-security)
-10. [Dates and time zones](#10-dates-and-time-zones)
-11. [Repeated taps and two devices](#11-repeated-taps-and-two-devices)
-12. [Tests](#12-tests)
-13. [Running it and going live](#13-running-it-and-going-live)
-14. [How we work together](#14-how-we-work-together)
-15. [Build plan](#15-build-plan)
-16. [Questions for you](#16-questions-for-you)
-17. [Words used here](#17-words-used-here)
+1. [Stack](#1-stack)
+2. [Architecture](#2-architecture)
+3. [Project structure](#3-project-structure)
+4. [Database](#4-database)
+5. [Domain rules](#5-domain-rules)
+6. [Server](#6-server)
+7. [API](#7-api)
+8. [Authentication](#8-authentication)
+9. [Frontend](#9-frontend)
+10. [Concurrency and retries](#10-concurrency-and-retries)
+11. [Security](#11-security)
+12. [Testing](#12-testing)
+13. [Environments and deployment](#13-environments-and-deployment)
+14. [Background work](#14-background-work)
+15. [Implementation plan](#15-implementation-plan)
 
-## 1. Decisions
+## 1. Stack
 
-| # | Decision | Why | What we give up |
-|---|---|---|---|
-| 1 | **TypeScript everywhere** | One language to learn well, and faster to deliver | Practice with Java and Spring |
-| 2 | **Next.js** for screens and server together | One project to run and deploy. No separate server to host, wake up or connect | We follow its way of organising files |
-| 3 | **Rules are plain functions**, shared by both sides | The form and the server use the same code, so they cannot disagree | Nothing |
-| 4 | **Drizzle** for the database | It looks like SQL, and TypeScript knows every column | A few special constraints are still written in SQL |
-| 5 | **Totals are counted, never stored** | Any past day can be edited, so a stored total could go out of date | A small query each time |
-| 6 | **Supabase only for Postgres and sign-in** | We never handle passwords | Tied to its sign-in service |
-| 7 | **No offline saving** | Merging offline edits is a project of its own | No saving without internet |
-
-### The tools
-
-| Tool | Its job in Daylo | Version |
+| Area | Choice | Version |
 |---|---|---|
-| Next.js and React | Screens, and the server that saves data | 16.5 and 19.3 |
-| TypeScript | The language, in strict mode | 5.9 |
-| Tailwind CSS and shadcn/ui | Styling, and ready-made parts such as pop-up sheets | 4.3 |
-| TanStack Query | Loads data and makes taps feel instant | 5 |
-| Zod | Checks everything that comes from outside | 4.6 |
-| Drizzle, with the `pg` driver | Talks to Postgres | 0.45 |
-| Supabase | Postgres database and sign-in | – |
-| Vitest and PGlite | Tests, with a real Postgres inside the test | 5.1 and 0.6 |
-| Playwright | Tests complete journeys in a browser | 1.66 |
-| Vercel | Hosting | – |
-| Node.js | Runs everything | 26 |
+| Runtime | Node.js | 26 |
+| Language | TypeScript, `strict` | 5.9 |
+| Framework | Next.js App Router, React | 16.5, 19.3 |
+| Styling | Tailwind CSS, shadcn/ui | 4.3 |
+| Server state | TanStack Query | 5 |
+| Validation | Zod | 4.6 |
+| Database | PostgreSQL on Supabase | 15 or later |
+| Database access | Drizzle ORM, `pg` driver, Drizzle Kit | 0.45, 8.23, 0.31 |
+| Sign-in | Supabase Auth with `@supabase/ssr`, Google only at launch | 0.12 |
+| Tests | Vitest, PGlite, Playwright | 5.1, 0.6, 1.66 |
+| Hosting | Vercel | – |
+| CI | GitHub Actions | – |
 
-I tried the main tools together in a throwaway project on 23 December 2026: type checks, database tests and the production build all passed. TypeScript 5.9 is the version Next.js sets up, although a newer one exists. One thing to know: Next.js also adds old Node types that stop Vitest from installing. `npm i -D @types/node@24` fixes it.
+Constraints that shaped the design:
 
-**Left out on purpose:** Docker, Redux, Redis, microservices, GraphQL and a separate API server. None solves a problem Daylo has.
+- One repository, one deployment and one language.
+- Any past day can be edited, so totals are calculated on read and never stored.
+- Free hosting plans at launch.
+- Saving needs a connection. Offline changes are not queued.
 
-## 2. The whole system
+## 2. Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Phone["Phone or computer"]
-        UI["Daylo screens<br/>React"]
+    subgraph Browser
+        UI["React components"] --> Q["TanStack Query"]
     end
-    subgraph Vercel["Vercel: one Next.js project"]
-        API["Server code<br/>/api/…"]
+    subgraph Vercel["Next.js on Vercel"]
+        P["proxy.ts<br/>renews the session"] --> R["Route handlers<br/>/api"]
+        R --> S["Services"]
+        S --> D["Drizzle"]
+        S --> Rules["Rules"]
     end
     subgraph Supabase
-        Auth["Sign-in<br/>Google, later email"]
-        DB[("PostgreSQL")]
+        A["Auth"]
+        PG[("PostgreSQL")]
     end
-    UI -- "tap: JSON" --> API
-    API -- "SQL" --> DB
-    UI -- "sign in" --> Auth
-    API -. "checks who you are" .-> Auth
+    Q -- "JSON, session cookie" --> P
+    UI -. "same rules" .-> Rules
+    UI -- "Google sign-in" --> A
+    P -- "renew" --> A
+    D -- "SQL, pooler" --> PG
 ```
 
-| Part | Does | Does not |
+| Layer | Responsibility | May import |
 |---|---|---|
-| Screens | Show data, send what the user wants | Have the final say |
-| Server code | Applies the rules, checks who owns what | Handle passwords |
-| Database | Stores the facts, refuses impossible data | Know what today is |
+| `features`, `components` | Render and collect input | `rules`, `shared`, `lib` |
+| Route handler | Check the session, parse input, call one service | `server`, `shared` |
+| Service | Transactions, ownership, loading and saving | `rules`, `shared`, other services |
+| Rules | Pure calculations and decisions | Nothing |
+| `shared` | Zod schemas and API types | Nothing in the project |
 
-The screens use the shared rules to show an answer **quickly**. The server uses the same rules to **decide**. We never trust a number sent by the browser, because anyone can change it.
+ESLint enforces these directions with `no-restricted-imports`. Files in `server` also import `server-only`, so the build fails if one reaches a client component.
 
-## 3. One tap, from start to finish
+**Writes go through route handlers, not Server Actions.** Plain HTTP endpoints can be tested without React and allow safe retries.
 
-This is **Mark today** on Go to the gym. If you can explain this diagram, you understand most of Daylo.
+**All user data is loaded by TanStack Query in the browser.** Page files stay static shells, so there is one cache to reason about. For that reason `cacheComponents` and `partialPrefetching`, which `create-next-app` turns on, are removed from `next.config.ts`.
+
+### Request flow: marking a day
 
 ```mermaid
 sequenceDiagram
-    actor U as User
-    participant S as Screen
-    participant R as Route
-    participant F as Service
-    participant D as Postgres
-    U->>S: Taps Mark today
-    S->>S: Shows ✓ Counted at once
-    S->>R: PUT /api/days/2026-12-23/goals/{id}/done
-    R->>R: Signed in? Body valid?
-    R->>F: setDone(userId, date, goalId, true)
-    Note over F,D: One transaction starts
-    F->>D: Lock the profile, then the goal
-    F->>F: Goal allowed (G1)? Not in the future (D4)?
-    F->>D: Add the task, or check the existing one
-    F->>D: Count this day and this goal again
-    Note over F,D: Transaction commits
-    F-->>S: Day 3 of 5, goal 121 of 250
-    S->>S: Replaces its guess with the real numbers
+    participant C as Component
+    participant Q as TanStack Query
+    participant H as Route handler
+    participant S as setDone service
+    participant D as PostgreSQL
+    C->>Q: mutate(goalId, done: true)
+    Q->>Q: Save a copy, update the cache
+    Q->>H: PUT /api/days/2026-12-23/goals/{id}/done
+    H->>H: Origin, session, Zod
+    H->>S: setDone(db, user, date, goalId, input)
+    S->>D: BEGIN, lock profile, lock goal
+    S->>S: canPlan (G1), not future (D4)
+    S->>D: Update the day task, or insert it
+    S->>D: Count the day and the goal
+    S->>D: COMMIT
+    S-->>Q: ChangeResult
+    Q->>Q: On error restore the copy, then refetch
 ```
 
-| If this goes wrong | This happens |
-|---|---|
-| No internet | The button goes back and the app says "Couldn't save. Try again." |
-| The reply is lost and the app tries again | The task is already checked, so nothing changes |
-| The goal belongs to someone else | 404, and nothing changes |
-| The server fails halfway | The transaction is undone. No half-saved day |
-
-The interesting step is "add the task, or check the existing one":
-
-```ts
-const [row] = await tx
-  .insert(dayTasks)
-  .values({ userId, localDate, goalId, goalTaskId, title, sortOrder, completedAt: new Date() })
-  .onConflictDoUpdate({
-    target: [dayTasks.goalTaskId, dayTasks.localDate],
-    targetWhere: sql`goal_task_id is not null and deleted_at is null`,
-    set: { completedAt: sql`coalesce(${dayTasks.completedAt}, now())` },
-  })
-  .returning({ id: dayTasks.id });
-```
-
-- **On conflict:** if the task is already on that day, Postgres updates it instead. Two taps at the same moment cannot create two tasks.
-- **Coalesce:** if it was already done, the first completion time stays.
-- Before this step, the service has loaded the goal **with the user's id**. If nothing came back, it has already answered 404.
-
-I ran this twice in a test: one row, same id.
-
-## 4. Folders
+## 3. Project structure
 
 ```text
-daylo/
-├── Documentation/
-├── src/
-│   ├── app/                 pages and routes (Next.js decides these names)
-│   │   ├── (app)/           My Day, Goals, Calendar, Stats, Settings
-│   │   ├── sign-in/
-│   │   └── api/             one folder for each address
-│   ├── features/            the parts of each screen
-│   │   ├── today/  goals/  calendar/  stats/
-│   ├── components/          shared parts: Tile, Sheet, Button, Toast
-│   ├── rules/               plain functions: percent, pace, days to spare
-│   ├── shared/              Zod schemas and the types made from them
-│   └── server/              database code. Never sent to the browser
-│       ├── schema.ts        tables
-│       ├── goals.ts  days.ts  progress.ts  profile.ts
-│       ├── auth.ts          who is signed in
-│       └── errors.ts
-├── drizzle/                 database changes, as numbered SQL files
-├── tests/                   database and journey tests
-├── .env.example             names of settings, never real values
-└── package.json
+src/
+├── app/
+│   ├── (app)/                     signed-in layout with the tab bar
+│   │   ├── page.tsx               /
+│   │   ├── day/[date]/            /day/2026-12-24
+│   │   ├── goals/                 /goals, new, archived, [id], [id]/edit
+│   │   ├── calendar/[period]/     /calendar/2026-12 and /calendar/2026
+│   │   ├── stats/  settings/
+│   ├── signin/  privacy/  terms/
+│   ├── auth/callback/route.ts
+│   ├── api/                       route handlers (section 7)
+│   ├── manifest.ts
+│   └── globals.css                design tokens
+├── proxy.ts
+├── features/                      today, goals, calendar, stats, settings
+├── components/                    shared UI; ui/ holds shadcn parts
+├── lib/                           api.ts, query-client.ts, supabase-browser.ts
+├── rules/                         day.ts, goal.ts, dates.ts
+├── shared/                        schemas.ts, types.ts
+└── server/
+    ├── schema.ts  db.ts  errors.ts  route.ts
+    ├── auth.ts  supabase.ts
+    └── profile.ts  goals.ts  days.ts  day-tasks.ts  progress.ts  calendar.ts  stats.ts  account.ts
+drizzle/                           SQL migrations
+tests/                             server tests; e2e/ for Playwright
 ```
 
-**Which folder does my code belong in?**
+Files use kebab-case, types PascalCase, and functions camelCase. Database names are snake_case, and Drizzle maps them. JSON is camelCase, which replaces the snake_case examples in the specification. Rule tests sit beside their file as `*.test.ts`.
 
-| Ask | Then |
+## 4. Database
+
+```mermaid
+erDiagram
+    profiles ||--o{ goals : owns
+    profiles ||--o{ day_tasks : owns
+    goals ||--|{ goal_tasks : has
+    goals ||--o{ day_tasks : "worked on by"
+    goals ||--o{ goal_changes : logs
+    goals ||--o{ goal_milestones : reaches
+    goal_tasks ||--o{ day_tasks : "copied to"
+    day_tasks |o--o{ day_tasks : "carried from"
+```
+
+| Table | Holds |
 |---|---|
-| Would it still be true if Daylo were a paper notebook? | `rules` |
-| Does it touch the database? | `server` |
-| Does it describe data that travels between screen and server? | `shared` |
-| Can the user see it? | `features` or `components` |
+| `profiles` | Name, time zone, week start. Same id as the Supabase Auth user |
+| `goals` | Window, target, stored state, archive date |
+| `goal_tasks` | Reusable tasks of a goal |
+| `day_tasks` | Every task on every date. The source for all totals |
+| `goal_changes` | History of dates, target, state and archiving |
+| `goal_milestones` | Targets already celebrated (P10) |
+| `account_deletions` | Progress of each account deletion. No link to `profiles`, because it must outlive it |
 
-Every file in `server` starts with `import "server-only"`. The build then fails if a screen imports it by accident, so passwords and SQL cannot reach the browser.
+A date without tasks has no row. Displayed goal status is calculated (section 5).
 
-That same line also stops our tests from loading the file. The fix is one setting in `vitest.config.ts` that replaces `server-only` with an empty file during tests. I tried it, and it works.
+### Schema
 
-## 5. Rules and types
+`src/server/schema.ts`:
 
-### A rule
+```ts
+import { sql } from "drizzle-orm";
+import {
+  bigint, boolean, check, date, foreignKey, index, integer, pgTable, primaryKey,
+  smallint, text, time, timestamp, unique, uniqueIndex, uuid,
+} from "drizzle-orm/pg-core";
+
+const moment = (name: string) => timestamp(name, { withTimezone: true });
+
+export const profiles = pgTable("profiles", {
+  id: uuid("id").primaryKey(), // Supabase Auth user id
+  displayName: text("display_name").notNull(),
+  timezone: text("timezone").notNull(),
+  weekStart: smallint("week_start").notNull().default(1), // 0 Sunday, 1 Monday
+  createdAt: moment("created_at").notNull().defaultNow(),
+}, (t) => [
+  check("profiles_name_length", sql`char_length(${t.displayName}) between 1 and 50`),
+  check("profiles_week_start", sql`${t.weekStart} in (0, 1)`),
+]).enableRLS();
+
+export const goals = pgTable("goals", {
+  id: uuid("id").primaryKey().defaultRandom(), // normally made by the client
+  userId: uuid("user_id").notNull().references(() => profiles.id, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  description: text("description"),
+  category: text("category", {
+    enum: ["learning", "fitness", "career", "reading", "project", "health", "finance", "other"],
+  }).notNull().default("other"),
+  startDate: date("start_date").notNull(),
+  endDate: date("end_date").notNull(),
+  targetActiveDays: integer("target_active_days").notNull(),
+  state: text("state", { enum: ["active", "paused", "completed"] }).notNull().default("active"),
+  archivedAt: moment("archived_at"),
+  firstCompletedAt: moment("first_completed_at"), // set once, never cleared (L5)
+  revision: integer("revision").notNull().default(1),
+  createdAt: moment("created_at").notNull().defaultNow(),
+  updatedAt: moment("updated_at").notNull().defaultNow(),
+}, (t) => [
+  unique("goals_id_user").on(t.id, t.userId),
+  index("goals_by_user").on(t.userId, t.archivedAt, t.endDate),
+  check("goals_title_length", sql`char_length(${t.title}) between 1 and 80`),
+  check("goals_description_length", sql`char_length(${t.description}) <= 500`),
+  check("goals_category", sql`${t.category} in ('learning','fitness','career','reading','project','health','finance','other')`),
+  check("goals_state", sql`${t.state} in ('active','paused','completed')`),
+  check("goals_window", sql`${t.endDate} >= ${t.startDate} and ${t.endDate} - ${t.startDate} + 1 <= 730`),
+  check("goals_target", sql`${t.targetActiveDays} between 1 and ${t.endDate} - ${t.startDate} + 1`),
+]).enableRLS();
+
+export const goalTasks = pgTable("goal_tasks", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  goalId: uuid("goal_id").notNull().references(() => goals.id, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  description: text("description"),
+  sortOrder: integer("sort_order").notNull(),
+  isEnabled: boolean("is_enabled").notNull().default(true),
+  revision: integer("revision").notNull().default(1),
+  createdAt: moment("created_at").notNull().defaultNow(),
+  deletedAt: moment("deleted_at"),
+}, (t) => [
+  unique("goal_tasks_id_goal").on(t.id, t.goalId),
+  index("goal_tasks_by_goal").on(t.goalId, t.sortOrder),
+  check("goal_tasks_title_length", sql`char_length(${t.title}) between 1 and 120`),
+  check("goal_tasks_description_length", sql`char_length(${t.description}) <= 500`),
+]).enableRLS();
+
+export const dayTasks = pgTable("day_tasks", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  userId: uuid("user_id").notNull().references(() => profiles.id, { onDelete: "cascade" }),
+  localDate: date("local_date").notNull(),
+  goalId: uuid("goal_id"), // goalId and goalTaskId are both null for a personal task
+  goalTaskId: uuid("goal_task_id"),
+  sourceTaskId: uuid("source_task_id"), // only for tasks carried forward (D5)
+  title: text("title").notNull(),
+  notes: text("notes"),
+  dueTime: time("due_time"),
+  isImportant: boolean("is_important").notNull().default(false),
+  sortOrder: integer("sort_order").notNull(),
+  completedAt: moment("completed_at"), // null means not done
+  revision: integer("revision").notNull().default(1),
+  createdAt: moment("created_at").notNull().defaultNow(),
+  updatedAt: moment("updated_at").notNull().defaultNow(),
+  deletedAt: moment("deleted_at"),
+}, (t) => [
+  unique("day_tasks_id_user").on(t.id, t.userId),
+  check("day_tasks_title_length", sql`char_length(${t.title}) between 1 and 120`),
+  check("day_tasks_notes_length", sql`char_length(${t.notes}) <= 1000`),
+  check("day_tasks_goal_pair", sql`(${t.goalId} is null) = (${t.goalTaskId} is null)`),
+  foreignKey({ name: "day_tasks_goal_fk", columns: [t.goalId, t.userId], foreignColumns: [goals.id, goals.userId] }).onDelete("cascade"),
+  foreignKey({ name: "day_tasks_goal_task_fk", columns: [t.goalTaskId, t.goalId], foreignColumns: [goalTasks.id, goalTasks.goalId] }).onDelete("cascade"),
+  uniqueIndex("one_goal_task_per_day").on(t.goalTaskId, t.localDate)
+    .where(sql`goal_task_id is not null and deleted_at is null`),
+  uniqueIndex("one_carried_copy_per_day").on(t.userId, t.sourceTaskId, t.localDate)
+    .where(sql`source_task_id is not null and deleted_at is null`),
+  index("day_tasks_by_date").on(t.userId, t.localDate).where(sql`deleted_at is null`),
+  index("day_tasks_done_by_goal").on(t.goalId, t.localDate)
+    .where(sql`completed_at is not null and deleted_at is null`),
+]).enableRLS();
+
+export const goalChanges = pgTable("goal_changes", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  goalId: uuid("goal_id").notNull().references(() => goals.id, { onDelete: "cascade" }),
+  field: text("field", { enum: ["start_date", "end_date", "target_active_days", "state", "archived_at"] }).notNull(),
+  oldValue: text("old_value"),
+  newValue: text("new_value"),
+  changedAt: moment("changed_at").notNull().defaultNow(),
+}, (t) => [
+  check("goal_changes_field", sql`${t.field} in ('start_date','end_date','target_active_days','state','archived_at')`),
+]).enableRLS();
+
+export const goalMilestones = pgTable("goal_milestones", {
+  goalId: uuid("goal_id").notNull().references(() => goals.id, { onDelete: "cascade" }),
+  target: integer("target").notNull(),
+  reachedAt: moment("reached_at").notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.goalId, t.target] })]).enableRLS();
+
+export const accountDeletions = pgTable("account_deletions", {
+  userId: uuid("user_id").primaryKey(), // no foreign key: must outlive the profile
+  requestedAt: moment("requested_at").notNull().defaultNow(),
+  sessionsEndedAt: moment("sessions_ended_at"),
+  dataErasedAt: moment("data_erased_at"),
+  loginDeletedAt: moment("login_deleted_at"),
+  verifiedAt: moment("verified_at"),
+}).enableRLS();
+```
+
+Drizzle cannot express `on delete set null` for a single column, so one foreign key is a hand-written migration, made with `drizzle-kit generate --custom --name carried_copy_fk`:
+
+```sql
+ALTER TABLE "day_tasks" ADD CONSTRAINT "day_tasks_source_fk"
+  FOREIGN KEY ("source_task_id", "user_id") REFERENCES "day_tasks" ("id", "user_id")
+  ON DELETE SET NULL ("source_task_id");
+```
+
+### What each constraint protects
+
+| Constraint | Guarantees |
+|---|---|
+| `one_goal_task_per_day` | A goal task appears once per date (G4) |
+| `one_carried_copy_per_day` | A task is never carried forward twice (D5) |
+| `day_tasks_goal_fk` on `(goal_id, user_id)` | A day task cannot point to another user's goal |
+| `day_tasks_goal_task_fk` on `(goal_task_id, goal_id)` | The goal task belongs to that goal |
+| `goals_window`, `goals_target` | At most 730 days, and a target that fits |
+| `goal_milestones` primary key | One celebration per target |
+
+Limits that need counting (50 goals, 20 tasks per goal, 100 tasks per day) are checked in services under a lock.
+
+### Core queries
+
+Calendar range. Dates without tasks are absent, and the client shows them as empty:
+
+```sql
+select local_date, count(completed_at) as done, count(*) as planned
+from day_tasks
+where user_id = $1 and local_date between $2 and $3 and deleted_at is null
+group by local_date
+order by local_date;
+```
+
+Active days of a goal:
+
+```sql
+select count(distinct local_date)
+from day_tasks
+where user_id = $1 and goal_id = $2
+  and completed_at is not null and deleted_at is null;
+```
+
+Lists of goals calculate active days for all goals in one grouped query, never one query per goal.
+
+### Migrations
+
+1. Change `schema.ts` and run `npm run db:generate`.
+2. Read the generated SQL and commit it.
+3. Run `npm run db:migrate` against the development project.
+
+A migration that has reached `main` is never edited. Migrations run before the new code is live, so each must also work with the previous version. To remove a column, first deploy code that no longer uses it, then drop it in a later release.
+
+## 5. Domain rules
+
+Rules are pure functions in `src/rules`. They never read the clock, the database or React. The server decides with them, and forms use the same functions for previews.
+
+| Function | Result | Rule |
+|---|---|---|
+| `percent(done, planned)` | `null` without a plan; otherwise rounded down, at least 1 if anything is done | C1–C4 |
+| `shade(done, planned)` | 0 none, 1 up to 25%, 2 up to 50%, 3 below 100%, 4 all. Compares the exact fraction, not the rounded percent | 7.9 |
+| `usableDays(goal, today, counted)` | Days from the later of today and the start to the end, both included, minus dates that already count | P6 |
+| `daysToSpare(target, active, usable)` | Usable days minus days to go. Below 0 means days short | P7, P8 |
+| `pacePerWeek(target, active, usable)` | Days to go × 7 ÷ usable, rounded up. `null` if reached or out of reach | P6 |
+| `sixMonthEnd(start)` | The day before the same date six months later, limited to that month's last day | 10 |
+| `goalStatus(goal, active, today)` | First match: archived, completed or finished early, ended, paused, upcoming, running | 5.6 |
+| `canPlan(goal, date, today)` | Whether tasks may be added to that date | G1 |
 
 ```ts
 /** null means nothing was planned, which is not the same as 0%. */
@@ -193,336 +370,798 @@ export function percent(done: number, planned: number): number | null {
 }
 ```
 
-No React, no database, no current time. It gets values and returns a value, so its test is one line. You will write the other rules this way.
-
-`number | null` is useful TypeScript: whoever calls this function **must** handle "no plan", or the code does not compile.
-
-### Data from outside
-
-TypeScript checks our code, but it disappears when the app runs. It cannot check what a browser really sends. Zod does that, and gives us the type for free:
-
 ```ts
-export const setDoneSchema = z.object({
-  done: z.boolean(),
-  goalTaskId: z.uuid().optional(),
-});
-export type SetDone = z.infer<typeof setDoneSchema>;
-```
-
-The screen uses the type, the server uses the check, and both come from one place.
-
-### TypeScript habits we keep
-
-- **`strict` stays on.** No `any`. If a type is truly unknown, use `unknown` and check it.
-- **No `as` to silence an error.** The error is usually right.
-- **Fixed choices are unions**, such as `"active" | "paused" | "completed"`, not plain strings.
-- **Let TypeScript work it out** inside functions. Write types for what goes in and out.
-
-## 6. Server code
-
-There are three small layers. Each has one job.
-
-| Layer | Where | Job |
-|---|---|---|
-| Route | `app/api/…/route.ts` | Who is asking? Is the input valid? Call one service function, return JSON |
-| Service | `server/*.ts` | Start the transaction, load data, call the rules, save |
-| Rule | `rules/*.ts` | Calculate or decide |
-
-A route stays about this short:
-
-```ts
-export async function PUT(request: Request, { params }: Props) {
-  const userId = await requireUser(request);
-  const { date, goalId } = await params;
-  const input = setDoneSchema.parse(await request.json());
-  return Response.json(await setDone(userId, date, goalId, input));
+export type GoalFacts = {
+  startDate: string;
+  endDate: string;
+  targetActiveDays: number;
+  state: "active" | "paused" | "completed";
+  archivedAt: Date | null;
+};
+/** G1: may tasks of this goal be added to this date? */
+export function canPlan(goal: GoalFacts, date: string, today: string): boolean {
+  if (goal.archivedAt) return false;
+  if (date < goal.startDate || date > goal.endDate) return false;
+  return date < today || goal.state === "active";
 }
 ```
 
-A small wrapper catches errors, so each route does not repeat it. Known problems become the codes in specification section 13, such as `goal_not_selectable`. Anything unexpected becomes `server_error` for the user, with details only in our log.
+### Dates
 
-**Why routes and not Server Actions?** Next.js can also call server functions directly from a form. Routes are ordinary HTTP: you can test them, see them in the browser's network tab, and use what you learn in any other job.
+| Concept | TypeScript | PostgreSQL | JSON |
+|---|---|---|---|
+| Calendar day | `string`, `"2026-12-23"` | `date` | `"2026-12-23"` |
+| Moment | `Date` | `timestamptz` | ISO 8601 in UTC |
+| Time zone | IANA name | `text` | `"Asia/Kolkata"` |
 
-### Transactions and locks
-
-A transaction means all of a change is saved, or none of it.
-
-| Change | Lock first | Reason |
-|---|---|---|
-| Add tasks to a day | The user's `profiles` row | Two requests cannot both take the last of 100 places |
-| Check a task, or delete a goal | The `goals` row | A goal cannot be deleted while its first task is being checked |
-| Both | `profiles`, then `goals` | Always the same order, so two requests cannot wait for each other forever |
-
-## 7. Database
-
-```mermaid
-erDiagram
-    profiles ||--o{ goals : owns
-    profiles ||--o{ day_tasks : owns
-    goals ||--|{ goal_tasks : "is split into"
-    goals ||--o{ day_tasks : "is worked on by"
-    goals ||--o{ goal_changes : remembers
-    goals ||--o{ goal_milestones : reaches
-    goal_tasks ||--o{ day_tasks : "is copied to"
-    day_tasks |o--o{ day_tasks : "carried forward from"
-```
-
-`account_deletions` stands alone on purpose, because it must outlive the profile. The complete SQL is in Appendix A of the specification.
-
-**The idea to remember:** `day_tasks` is the only record of what someone did. Day completion, active days, the calendar and Stats are all questions we ask that table.
-
-### Changing the database
-
-1. Edit `server/schema.ts`.
-2. Run `npm run db:generate`. Drizzle writes a numbered SQL file in `drizzle/`.
-3. **Read the SQL**, and add by hand the few constraints Drizzle cannot express. They are in Appendix A.
-4. Run `npm run db:migrate`.
-
-Never edit a file that has reached `main`. Make a new one. Each step of the build plan adds only the tables it needs.
-
-### What the database checks for itself
-
-Code can have bugs, so the most important rules are also in Postgres: one copy of a goal task per day, one carried copy, a target that fits its window, and no link to another user's goal. If our TypeScript is wrong, Postgres refuses.
-
-### Connection
-
-Each Vercel function opens its own connection, so we go through Supabase's **transaction pooler** (port 6543), which shares a small number of them. It does not support named prepared statements. [[1]](#sources) We use the `pg` driver, which does not use them unless we ask. Migrations use the session pooler on port 5432.
-
-## 8. Screens
-
-### Where each kind of data lives
-
-| Kind | Example | Kept in |
-|---|---|---|
-| From the server | Tasks, goals, totals | TanStack Query |
-| Part of the address | Which day or month is open | The URL, so Back works |
-| Only on this screen | Is the sheet open? Half-typed text | `useState` |
-
-### Server and client components
-
-Next.js runs components on the server unless a file starts with `"use client"`. We keep it simple:
-
-- **A page file** reads the address and shows one feature. No `"use client"`.
-- **Anything you tap or type in** has `"use client"` and gets data through TanStack Query.
-
-### Making a tap feel instant
-
-This is called an **optimistic update**:
-
-1. Remember what the screen shows now.
-2. Change the screen straight away.
-3. Send the request.
-4. If it works, use the server's numbers.
-5. If it fails, put back what we remembered and show a message.
-
-We use it for checking, marking, reordering and removing. Forms wait for the server.
-
-### Habits
-
-- Build at 360 px wide first, then widen.
-- Use real buttons and labels, so keyboards and screen readers work.
-- Colours and sizes from specification section 8 are set once, in `globals.css`.
-- "115 days to spare" on the New goal form comes from the shared rule, so it changes with every key and needs no request.
-
-## 9. Sign-in and security
-
-1. The user signs in with Google through Supabase.
-2. Supabase puts a signed session in the browser's cookies.
-3. `proxy.ts` renews it before it expires.
-4. Every route calls `requireUser`. It checks the signature with Supabase's `getClaims()` and returns the user's id.
-
-On the server we never use `getSession()`. It reads the cookie without checking it. [[2]](#sources)
-
-| Danger | Our protection |
-|---|---|
-| Reading someone else's data | Every query includes the user's id. A test with two accounts covers every route |
-| Another website sending requests as the user | `requireUser` refuses a change whose `Origin` is not our own address |
-| Harmful scripts on the page | React shows text as text. A content security policy blocks unknown scripts |
-| Skipping our server and reading tables through Supabase | Row-level security is on for every table, with no public access |
-| Secrets in the repository | It is **public**. Secrets live only in Vercel and in `.env.local`, which Git ignores |
-| SQL injection | Drizzle always passes values as parameters |
-
-Two values look alike but are very different:
-
-- The Supabase **publishable** key is meant to be in the browser. It gives no access to our tables.
-- The Supabase **secret** key and the database address can do anything. If one is ever committed, we replace it at once. Deleting the commit is not enough.
-
-Next.js sends every setting that starts with `NEXT_PUBLIC_` to the browser. Never give a secret that name.
-
-## 10. Dates and time zones
-
-Most bugs in an app like this would be about dates, so there are three fixed ideas:
-
-| Idea | TypeScript | Postgres |
-|---|---|---|
-| **A day** in the user's life | text, `"2026-12-23"` | `date` |
-| **A moment** in time | `Date` | `timestamptz` |
-| **A time zone** | text, `"Asia/Kolkata"` | `text` |
-
-- A task belongs to a **day**. We never turn a day into a `Date` and back. `new Date("2026-12-23")` means midnight in UTC, which is still the 22nd in New York.
-- **Today** comes from one function. The moment is passed in, so a test can set it to one second before midnight:
+Days in this format compare correctly with `<` and `>`. Only `rules/dates.ts` may convert a day to a number:
 
 ```ts
+const DAY_MS = 86_400_000;
+
+/** Today's date for someone in this time zone, such as "2026-12-23". */
 export function todayIn(timeZone: string, now: Date): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone }).format(now);
 }
+
+/** Days since 1970-01-01. The only place where a day becomes a number. */
+function toDayNumber(day: string): number {
+  return Date.parse(`${day}T00:00:00Z`) / DAY_MS;
+}
+export function addDays(day: string, count: number): string {
+  return new Date((toDayNumber(day) + count) * DAY_MS).toISOString().slice(0, 10);
+}
+/** Both ends count: the 23rd to the 24th is 2. */
+export function daysInclusive(from: string, to: string): number {
+  return toDayNumber(to) - toDayNumber(from) + 1;
+}
 ```
 
-- Counting days between two dates is a small helper in `rules/dates.ts`. You will write it.
+"Today" always comes from the **saved** profile time zone, on client and server. Services take `now` as a parameter, so tests can set it.
 
-**Example.** At 19:00 UTC on 23 December it is the 24th in Kolkata and the 23rd in New York. The same moment is two different days, so the server must know who is asking.
+## 6. Server
 
-## 11. Repeated taps and two devices
+### Route wrapper
 
-| Situation | Solution |
-|---|---|
-| A tick is sent twice | Send the wanted result (`done: true`), never "switch it" (G6) |
-| The reply to "create goal" is lost, and the app tries again | **The app makes the new goal's id itself.** The same id arrives twice, and the second one is ignored (Test 56) |
-| Add all is tapped twice | A unique index on source task and date (D5) |
-| Notes on the phone, a tick on the laptop | Only changed fields are sent, so both survive (Test 54) |
-| The same notes changed on both | `revision` no longer matches: 409, and the user chooses (Test 55) |
-| The target is reached on two devices | Only the request that adds the milestone row gets `celebrate: true` (P10) |
+Every signed-in route uses `route()`. It checks the origin and session, and turns errors into JSON:
 
-An id made with `crypto.randomUUID()` is safe to create in the browser. If someone sends an id that belongs to another user, the server answers 404 and changes nothing. I tested both cases.
+```ts
+import { requireUser, type User } from "./auth";
+import { AppError, toResponse } from "./errors";
 
-## 12. Tests
+type Context<P> = { params: Promise<P> };
+type Handler<P> = (input: { request: Request; user: User; params: P }) => Promise<unknown>;
 
-| Kind | Tool | Checks |
+export function assertSameOrigin(request: Request) {
+  if (request.method === "GET") return;
+  const origin = request.headers.get("origin");
+  if (!origin || !URL.canParse(origin) || new URL(origin).host !== request.headers.get("host")) {
+    throw new AppError("wrong_origin", "Request refused.");
+  }
+}
+
+export async function readJson(request: Request): Promise<unknown> {
+  try { return await request.json(); }
+  catch { throw new AppError("invalid_field", "The request is not valid JSON."); }
+}
+
+/** Every signed-in route goes through here: origin, session, errors, JSON. */
+export function route<P = object>(handler: Handler<P>) {
+  return async (request: Request, context: Context<P>): Promise<Response> => {
+    try {
+      assertSameOrigin(request);
+      const user = await requireUser();
+      const result = await handler({ request, user, params: await context.params });
+      return Response.json(result ?? null, { headers: { "Cache-Control": "private, no-store" } });
+    } catch (error) {
+      return toResponse(error);
+    }
+  };
+}
+```
+
+A handler contains only parsing and one service call:
+
+```ts
+import { z } from "zod";
+import { setDone } from "@/server/days";
+import { db } from "@/server/db";
+import { readJson, route } from "@/server/route";
+import { daySchema, setDoneSchema } from "@/shared/schemas";
+
+const paramsSchema = z.object({ date: daySchema, goalId: z.uuid() });
+
+export const PUT = route<{ date: string; goalId: string }>(async ({ request, user, params }) => {
+  const { date, goalId } = paramsSchema.parse(params);
+  const input = setDoneSchema.parse(await readJson(request));
+  return setDone(db, user, date, goalId, input);
+});
+```
+
+### Services
+
+- Each file starts with `import "server-only"`. Most listings here leave it out.
+- The signature is `(db, user, …input, now?)`. Taking `db` as a parameter lets tests pass their own database.
+- Every query filters by `user.id`. Child tables without a user column are reached only through a goal already loaded for that user.
+- A missing row and another user's row give the same `not_found`.
+- Changes that touch several rows run in one transaction.
+
+`setDone` is the reference for all others:
+
+```ts
+import { and, asc, eq, isNull, max, sql } from "drizzle-orm";
+import { todayIn } from "@/rules/dates";
+import { canPlan } from "@/rules/goal";
+import type { ChangeResult, SetDone } from "@/shared/schemas";
+import type { User } from "./auth";
+import type { Db } from "./db";
+import { AppError } from "./errors";
+import { dayTotals, goalTotals } from "./progress";
+import { dayTasks, goals, goalTasks, profiles } from "./schema";
+
+export async function setDone(
+  db: Db, user: User, date: string, goalId: string, input: SetDone, now = new Date(),
+): Promise<ChangeResult> {
+  const today = todayIn(user.timezone, now);
+  if (input.done && date > today) throw new AppError("future_day", "You can check this off when the day comes.");
+
+  return db.transaction(async (tx) => {
+    // Lock order is always profile, then goal.
+    await tx.select({ id: profiles.id }).from(profiles).where(eq(profiles.id, user.id)).for("update");
+    const [goal] = await tx.select().from(goals)
+      .where(and(eq(goals.id, goalId), eq(goals.userId, user.id))).for("update");
+    if (!goal) throw new AppError("not_found", "This goal doesn’t exist.");
+
+    const tasks = await tx.select().from(goalTasks)
+      .where(and(eq(goalTasks.goalId, goal.id), isNull(goalTasks.deletedAt), eq(goalTasks.isEnabled, true)))
+      .orderBy(asc(goalTasks.sortOrder));
+    const goalTaskId = input.goalTaskId ?? (tasks.length === 1 ? tasks[0].id : undefined);
+    if (!goalTaskId) throw new AppError("invalid_field", "Choose a task.", { field: "goalTaskId" });
+
+    const onDay = and(
+      eq(dayTasks.userId, user.id), eq(dayTasks.goalId, goal.id), eq(dayTasks.localDate, date),
+      eq(dayTasks.goalTaskId, goalTaskId), isNull(dayTasks.deletedAt),
+    );
+    const updated = await tx.update(dayTasks)
+      .set({ completedAt: input.done ? sql`coalesce(${dayTasks.completedAt}, ${now.toISOString()}::timestamptz)` : null })
+      .where(onDay).returning({ id: dayTasks.id });
+
+    if (updated.length === 0 && input.done) {
+      const task = tasks.find((t) => t.id === goalTaskId);
+      if (!task) throw new AppError("not_found", "This task doesn’t exist.");
+      if (!canPlan(goal, date, today)) throw new AppError("goal_not_selectable", "This goal can’t be added to this day.");
+      const { planned } = await dayTotals(tx, user.id, date);
+      if (planned >= 100) throw new AppError("limit_reached", "A day can have up to 100 tasks.", { freePlaces: 0 });
+      const [last] = await tx.select({ sortOrder: max(dayTasks.sortOrder) }).from(dayTasks)
+        .where(and(eq(dayTasks.userId, user.id), eq(dayTasks.localDate, date)));
+      await tx.insert(dayTasks).values({
+        userId: user.id, localDate: date, goalId: goal.id, goalTaskId: task.id,
+        title: task.title, sortOrder: (last.sortOrder ?? 0) + 1, completedAt: now,
+      });
+    }
+    if (input.done && !goal.firstCompletedAt) {
+      await tx.update(goals).set({ firstCompletedAt: now }).where(eq(goals.id, goal.id)); // L5
+    }
+    return { days: [await dayTotals(tx, user.id, date)], goals: [await goalTotals(tx, goal, today)] };
+  });
+}
+```
+
+It updates before it inserts. A task already on the day can therefore be checked even if its goal is now paused or archived (G1, L3). Only adding a new one requires `canPlan`.
+
+### Totals
+
+```ts
+import { and, count, countDistinct, eq, gte, isNotNull, isNull, sql } from "drizzle-orm";
+import { percent } from "@/rules/day";
+import { daysInclusive } from "@/rules/dates";
+import type { DayTotals, GoalTotals } from "@/shared/schemas";
+import type { Db } from "./db";
+import { dayTasks, goalMilestones, goals } from "./schema";
+
+export async function dayTotals(db: Db, userId: string, date: string): Promise<DayTotals> {
+  const [row] = await db
+    .select({ done: count(dayTasks.completedAt), planned: count() })
+    .from(dayTasks)
+    .where(and(eq(dayTasks.userId, userId), eq(dayTasks.localDate, date), isNull(dayTasks.deletedAt)));
+  return { date, ...row, percent: percent(row.done, row.planned), shade: 0 };
+}
+
+export async function goalTotals(db: Db, goal: typeof goals.$inferSelect, today: string): Promise<GoalTotals> {
+  const [row] = await db
+    .select({
+      activeDays: countDistinct(dayTasks.localDate),
+      counted: sql<number>`count(distinct ${dayTasks.localDate}) filter (where ${gte(dayTasks.localDate, today)})`.mapWith(Number),
+    })
+    .from(dayTasks)
+    .where(and(
+      eq(dayTasks.userId, goal.userId), eq(dayTasks.goalId, goal.id),
+      isNotNull(dayTasks.completedAt), isNull(dayTasks.deletedAt),
+    ));
+  const target = goal.targetActiveDays;
+  const from = today > goal.startDate ? today : goal.startDate;
+  const usable = Math.max(0, daysInclusive(from, goal.endDate) - row.counted);
+  const targetReached = row.activeDays >= target;
+  const reached = targetReached
+    ? await db.insert(goalMilestones).values({ goalId: goal.id, target }).onConflictDoNothing().returning()
+    : [];
+  return {
+    id: goal.id, activeDays: row.activeDays, target,
+    daysToSpare: usable - Math.max(0, target - row.activeDays),
+    targetReached, celebrate: reached.length === 1,
+  };
+}
+```
+
+The insert into `goal_milestones` returns a row only the first time, so exactly one response has `celebrate: true`. When an edit lowers the target to a number already reached, the same row is written without a celebration.
+
+`shade` and the days-to-spare calculation move to `rules` in step 1. The `shade: 0` above is a placeholder until then.
+
+### Errors
+
+```ts
+import { z } from "zod";
+
+const STATUS = {
+  not_signed_in: 401, wrong_origin: 403, not_found: 404,
+  profile_missing: 409, account_closing: 409, future_day: 409, goal_not_selectable: 409,
+  already_on_day: 409, task_done: 409, goal_has_history: 409, finished_outside_window: 409,
+  action_not_allowed: 409, last_goal_task: 409, limit_reached: 409, changed_elsewhere: 409,
+  invalid_field: 422, too_many_requests: 429, server_error: 500,
+} as const;
+export type ErrorCode = keyof typeof STATUS;
+
+export class AppError extends Error {
+  constructor(readonly code: ErrorCode, message: string, readonly details: Record<string, unknown> = {}) {
+    super(message);
+  }
+}
+
+export function toResponse(error: unknown): Response {
+  if (error instanceof z.ZodError) {
+    const [issue] = error.issues;
+    return toResponse(new AppError("invalid_field", issue.message, { field: issue.path.join(".") }));
+  }
+  if (error instanceof AppError) {
+    const { code, message, details } = error;
+    return Response.json({ error: { code, message, ...details } }, { status: STATUS[code] });
+  }
+  const requestId = crypto.randomUUID();
+  // Database errors can contain titles and notes, so only the name is logged.
+  console.error({ requestId, error: error instanceof Error ? error.name : "unknown" });
+  return Response.json({ error: { code: "server_error", message: "Something went wrong.", requestId } }, { status: 500 });
+}
+```
+
+### Database connection
+
+```ts
+import "server-only";
+import { drizzle } from "drizzle-orm/node-postgres";
+import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
+import { Pool } from "pg";
+import * as schema from "./schema";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3, idleTimeoutMillis: 10_000 });
+
+/** Services accept this type, so tests can pass a PGlite database. */
+export type Db = PgDatabase<PgQueryResultHKT, typeof schema>;
+export const db: Db = drizzle(pool, { schema });
+```
+
+`DATABASE_URL` is the Supabase transaction pooler (port 6543), which suits short-lived functions. It does not support named prepared statements, and `pg` uses them only when a query is given a name. Migrations and backups use the session pooler (port 5432).
+
+## 7. API
+
+All paths start with `/api`. The user always comes from the session and never from the request.
+
+- The client creates ids with `crypto.randomUUID()` for new goals, goal tasks, personal tasks and copies.
+- A `PATCH` that changes text or settings sends `revision`. Checking and reordering do not.
+- Unknown fields are refused (`z.strictObject`), and text is trimmed before length checks.
+
+### Endpoints
+
+| Method and path | Body | Returns |
 |---|---|---|
-| Rules | Vitest | Every calculation, including edge cases |
-| Server | Vitest and PGlite | Service functions with real SQL |
-| Journeys | Playwright | Specification journeys 6.1 to 6.5 at phone size |
+| `GET /me` | – | `Profile` |
+| `PUT /me` | `displayName, timezone, weekStart` | `Profile`. Creates it once |
+| `PATCH /me` | Any of the same fields | `Profile` |
+| `DELETE /me` | `confirm: "DELETE"` | `{ status }` |
+| `GET /me/export` | – | JSON file |
+| `GET /goals?group=current\|finished\|archived` | – | `GoalSummary[]` |
+| `POST /goals` | `id, title, description?, category?, startDate, endDate, targetActiveDays, tasks[]` | `GoalDetail` |
+| `GET /goals/{id}` | – | `GoalDetail` |
+| `PATCH /goals/{id}` | Changed fields, `revision`, `removeOutside?` | `GoalDetail` |
+| `DELETE /goals/{id}` | – | `null` |
+| `POST /goals/{id}/actions` | `action, plannedTasks?, endDate?, restoreTaskIds?` | `GoalDetail` and `removedTaskIds` |
+| `GET /goals/{id}/active-days?month=` | – | `string[]` |
+| `POST /goals/{id}/past-days` | `dates[], goalTaskId, preview` | `toAdd, alreadyCounted, fullDates, activeDays` |
+| `POST /goals/{id}/tasks` | `id, title, description?` | `GoalTask` |
+| `PUT /goals/{id}/task-order` | `ids[]` | `GoalTask[]` |
+| `PATCH /goal-tasks/{id}` | `title?, description?, isEnabled?, revision` | `GoalTask` |
+| `DELETE /goal-tasks/{id}` | – | `null` |
+| `GET /days/{date}` | – | `DayView` |
+| `POST /days/{date}/tasks` | `id, title, notes?, dueTime?, isImportant?` | `ChangeResult` |
+| `PUT /days/{date}/order` | `ids[]` | `ChangeResult` |
+| `POST /days/{date}/carry-forward` | `ids[]` | `ChangeResult`, `added`, `skipped` |
+| `PUT /days/{date}/goals/{goalId}` | `goalTaskIds?` | `ChangeResult` |
+| `DELETE /days/{date}/goals/{goalId}` | – | `ChangeResult`, `removedTaskIds` |
+| `PUT /days/{date}/goals/{goalId}/done` | `done, goalTaskId?` | `ChangeResult` |
+| `PATCH /day-tasks/{id}` | `done`, or changed text with `revision` | `ChangeResult` |
+| `DELETE /day-tasks/{id}` | – | `ChangeResult` |
+| `POST /day-tasks/{id}/move` | `date` | `ChangeResult` for both dates |
+| `POST /day-tasks/copy` | `id, from, date` | `ChangeResult` |
+| `POST /day-tasks/restore` | `ids[]` | `ChangeResult`, `skipped` |
+| `GET /calendar?from=&to=` | – | `DayTotals[]`, up to 366 days |
+| `GET /stats?period=` | – | `Stats` |
+| `GET /health` | – | 200 if the database answers. No session |
+| `GET /cron/daily` | – | `CRON_SECRET` instead of a session |
 
-**PGlite is real Postgres that runs inside the test.** There is nothing to install and each test file starts with an empty database. All tables from Appendix A work in it.
+### Shared types
 
-Its limit is one connection, so it cannot show two requests arriving together. The few tests about that (such as Test 69) run against the Postgres that GitHub Actions provides.
+Inputs are Zod schemas, and their types are inferred. Responses are plain types:
 
-Every bug gets a failing test before its fix. We do not chase a coverage number, but every rule in section 5 of the specification needs a test.
+```ts
+export type DayTotals = {
+  date: string; done: number; planned: number;
+  percent: number | null; shade: 0 | 1 | 2 | 3 | 4;
+};
 
-## 13. Running it and going live
+export type GoalTotals = {
+  id: string; activeDays: number; target: number;
+  daysToSpare: number; targetReached: boolean; celebrate: boolean;
+};
 
-### On your computer
+/** Returned by every change to a day. */
+export type ChangeResult = { days: DayTotals[]; goals: GoalTotals[] };
 
-You need Git, Node.js 26 and an editor such as VS Code. After step 0:
+export type DayTask = {
+  id: string; title: string; done: boolean;
+  goal: { id: string; title: string; goalTaskId: string } | null;
+  notes: string | null; dueTime: string | null; isImportant: boolean; revision: number;
+};
 
-```bash
-npm install
-npm run dev      # http://localhost:3000
-npm run check    # lint, types and tests
+export type DayView = DayTotals & {
+  when: "past" | "today" | "future";
+  tasks: DayTask[];
+  goals: (Omit<GoalTotals, "celebrate"> & {
+    title: string;
+    counted: boolean;                    // this date is an active day
+    selected: "none" | "some" | "all";
+    canPlan: boolean;
+    tasks: { goalTaskId: string; title: string; onDay: boolean; done: boolean }[];
+  })[];
+  unfinishedYesterday: { id: string; title: string }[];   // filled only for today
+};
 ```
 
-### Three places
+### Error codes
 
-| | Your computer | Preview | Live |
+```json
+{ "error": { "code": "limit_reached", "message": "A day can have up to 100 tasks.", "freePlaces": 0 } }
+```
+
+| Status | Codes |
+|---|---|
+| 401 | `not_signed_in` |
+| 403 | `wrong_origin` |
+| 404 | `not_found` |
+| 409 | `profile_missing`, `account_closing`, `future_day`, `goal_not_selectable`, `already_on_day`, `task_done`, `goal_has_history`, `finished_outside_window`, `action_not_allowed`, `last_goal_task`, `limit_reached`, `changed_elsewhere` |
+| 422 | `invalid_field`, with `field` |
+| 429 | `too_many_requests` |
+| 500 | `server_error`, with `requestId` |
+
+Clients act on `code`, never on `message`.
+
+## 8. Authentication
+
+Launch uses Google sign-in only. Email sign-up, passwords and `/reset-password` from the specification come later, because they need an email provider.
+
+1. `/signin` calls `signInWithOAuth({ provider: "google" })` with `redirectTo` set to `/auth/callback`.
+2. Google returns to Supabase, which redirects to `/auth/callback?code=…`.
+3. The callback exchanges the code for a session. `@supabase/ssr` stores it in cookies.
+4. If `GET /api/me` answers `profile_missing`, the app shows the setup screen, prefilled with the Google name and the device time zone, and calls `PUT /api/me`.
+
+`src/app/auth/callback/route.ts`:
+
+```ts
+import { NextResponse } from "next/server";
+import { supabaseServer } from "@/server/supabase";
+
+/** Where to go after sign-in. Never another site. */
+function safeNext(url: URL): URL {
+  const home = new URL("/", url.origin);
+  const next = url.searchParams.get("next") ?? "/";
+  if (!URL.canParse(next, url.origin)) return home;
+  const target = new URL(next, url.origin);
+  return target.origin === url.origin ? target : home;
+}
+
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const code = url.searchParams.get("code");
+  if (code) {
+    const supabase = await supabaseServer();
+    const { error } = await supabase.auth.exchangeCodeForSession(code);
+    if (!error) return NextResponse.redirect(safeNext(url));
+  }
+  return NextResponse.redirect(new URL("/sign-in?error=1", url.origin));
+}
+```
+
+`src/proxy.ts` renews the session and redirects signed-out visitors. API routes answer 401 instead:
+
+```ts
+import { createServerClient } from "@supabase/ssr";
+import { NextResponse, type NextRequest } from "next/server";
+
+export async function proxy(request: NextRequest) {
+  let response = NextResponse.next({ request });
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+    {
+      cookies: {
+        getAll: () => request.cookies.getAll(),
+        setAll: (items) => {
+          items.forEach(({ name, value }) => request.cookies.set(name, value));
+          response = NextResponse.next({ request });
+          items.forEach(({ name, value, options }) => response.cookies.set(name, value, options));
+        },
+      },
+    },
+  );
+  const { data } = await supabase.auth.getClaims(); // also renews an expiring session
+  const { pathname, search } = request.nextUrl;
+  const open = ["/sign-in", "/auth/", "/privacy", "/terms", "/api/"].some((p) => pathname.startsWith(p));
+  if (!data && !open) {
+    const url = new URL("/sign-in", request.url);
+    url.searchParams.set("next", pathname + search);
+    return NextResponse.redirect(url);
+  }
+  return response;
+}
+
+export const config = {
+  matcher: ["/((?!_next/|icons/|manifest.webmanifest|favicon.ico).*)"],
+};
+```
+
+The proxy is a convenience, not the protection. Every route checks the session itself:
+
+```ts
+import { eq } from "drizzle-orm";
+import { db } from "./db";
+import { AppError } from "./errors";
+import { accountDeletions, profiles } from "./schema";
+import { supabaseServer } from "./supabase";
+
+export type User = { id: string; timezone: string };
+
+/** The verified user id. Used directly only by PUT /api/me, before a profile exists. */
+export async function requireLogin(): Promise<string> {
+  const supabase = await supabaseServer();
+  const { data } = await supabase.auth.getClaims(); // checks the signature and expiry
+  if (!data?.claims.sub) throw new AppError("not_signed_in", "Please sign in.");
+  const [closing] = await db.select().from(accountDeletions).where(eq(accountDeletions.userId, data.claims.sub));
+  if (closing) throw new AppError("account_closing", "This account is being deleted.");
+  return data.claims.sub;
+}
+
+export async function requireUser(): Promise<User> {
+  const id = await requireLogin();
+  const [user] = await db.select({ id: profiles.id, timezone: profiles.timezone }).from(profiles).where(eq(profiles.id, id));
+  if (!user) throw new AppError("profile_missing", "Finish setting up your profile.");
+  return user;
+}
+```
+
+- `getClaims()` verifies the token's signature. `getSession()` does not, so it is never used on the server.
+- The Supabase projects use asymmetric JWT signing keys, so verification needs no network call.
+- `PUT /me` uses `requireLogin` because no profile exists yet. All other routes use `requireUser`.
+
+## 9. Frontend
+
+### State
+
+| State | Where |
+|---|---|
+| Server data | TanStack Query |
+| Selected day, month, period | URL |
+| Open sheets, form drafts | `useState` |
+
+### Query keys
+
+| Key | Data | Refreshed after |
+|---|---|---|
+| `["me"]` | Profile | Settings change. A new time zone refreshes everything |
+| `["day", date]` | `DayView` | Any change to that date, any goal change |
+| `["goals", group]`, `["goals", "detail", id]` | Goals | Any goal or day change |
+| `["calendar", from, to]` | `DayTotals[]` | Any day change |
+| `["stats", period]` | `Stats` | Any day change |
+
+Defaults: `staleTime` 30 seconds, and refetch when the app returns to the foreground. Mutations use `networkMode: "always"`, so they fail at once without a connection instead of waiting to be sent later. A mutation is retried once if no reply arrived, and never after an `ApiError`.
+
+### API client
+
+```ts
+export class ApiError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string, readonly details: Record<string, unknown>) {
+    super(message);
+  }
+}
+
+export async function api<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    method,
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const { code = "server_error", message = "Couldn’t save. Try again.", ...details } = data?.error ?? {};
+    throw new ApiError(response.status, code, message, details);
+  }
+  return data as T;
+}
+```
+
+### Optimistic updates
+
+Checking, marking, reordering and removing update the cache first. Forms wait for the server. `useSetDone` is the pattern:
+
+```ts
+"use client";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { api } from "@/lib/api";
+import type { ChangeResult, DayTotals, GoalTotals } from "@/shared/schemas";
+
+type DayView = DayTotals & { goals: (Pick<GoalTotals, "id" | "activeDays" | "target"> & { counted: boolean })[] };
+
+export function useSetDone(date: string) {
+  const client = useQueryClient();
+  const key = ["day", date] as const;
+  return useMutation({
+    mutationKey: key,
+    scope: { id: `day-${date}` }, // changes to one day are sent in order
+    mutationFn: (v: { goalId: string; done: boolean; goalTaskId?: string }) =>
+      api<ChangeResult>("PUT", `/days/${date}/goals/${v.goalId}/done`, { done: v.done, goalTaskId: v.goalTaskId }),
+    onMutate: async (v) => {
+      await client.cancelQueries({ queryKey: key });
+      const before = client.getQueryData<DayView>(key);
+      client.setQueryData<DayView>(key, (day) => day && {
+        ...day,
+        goals: day.goals.map((g) => (g.id === v.goalId ? { ...g, counted: v.done } : g)),
+      });
+      return { before };
+    },
+    onError: (_error, _v, context) => client.setQueryData(key, context?.before),
+    onSettled: () => {
+      if (client.isMutating({ mutationKey: key }) > 1) return; // the last one refreshes
+      return Promise.all([["day", date], ["goals"], ["calendar"], ["stats"]].map((queryKey) => client.invalidateQueries({ queryKey })));
+    },
+  });
+}
+```
+
+- `scope` sends changes to one day in order, so check then uncheck cannot arrive reversed.
+- Only the last running change refetches, so an older response cannot undo a newer tap.
+- When the reply has `celebrate: true`, the component opens the celebration.
+- Undo uses the state before the tap. If marking added the task, Undo removes it. If the task was already there, Undo unchecks it (G6).
+
+### Components
+
+- Page files have no `"use client"`. They read the URL and render one feature component, which does.
+- `DayScreen` takes a date and serves both `/` and `/day/[date]`.
+- `GoalForm` serves create and edit. It calculates pace and days to spare with `rules` on each change.
+- Sheets use the shadcn `Drawer` on phones and `Dialog` from 1024 px.
+- The calendar is a CSS grid of links with full labels, such as "23 December, 3 of 5 done".
+- After midnight the open day stays open and a bar offers Go to Today (D8). A timer and the foreground event both check the date.
+
+Design tokens from specification section 8 are CSS variables in `globals.css`. Components use token names, never colour values.
+
+## 10. Concurrency and retries
+
+| Case | Mechanism |
+|---|---|
+| Same tick sent twice | The request states the result (`done: true`). The update and unique index make it repeatable |
+| Create sent twice | Client-made id with `on conflict (id) do nothing`, then read back by id **and** user |
+| An id that belongs to someone else | The read back finds nothing: `not_found` |
+| Carry forward sent twice | `source_task_id` with `one_carried_copy_per_day` |
+| Two edits of the same text | `update … where id = $1 and user_id = $2 and revision = $3`. No row updated: `changed_elsewhere` with the current version |
+| Reorder with an outdated list | The ids must match the day exactly. Otherwise `changed_elsewhere`, and the client refetches |
+| Two requests adding the 100th task | Both lock the profile row first |
+| Checking a task while its goal is deleted | Both lock the goal row |
+
+**Lock order is always `profiles`, then `goals`.** Keeping one order prevents deadlocks.
+
+```ts
+import { and, eq } from "drizzle-orm";
+import type { Db } from "./db";
+import { AppError } from "./errors";
+import { goals, goalTasks } from "./schema";
+type NewGoal = Pick<typeof goals.$inferInsert, "title" | "startDate" | "endDate" | "targetActiveDays"> & { id: string; tasks: string[] };
+
+export async function createGoal(db: Db, userId: string, { tasks, ...input }: NewGoal) {
+  return db.transaction(async (tx) => {
+    const added = await tx.insert(goals).values({ ...input, userId })
+      .onConflictDoNothing({ target: goals.id }).returning({ id: goals.id });
+    if (added.length === 1) {
+      const titles = tasks.length > 0 ? tasks : [input.title];
+      await tx.insert(goalTasks).values(titles.map((title, i) => ({ goalId: input.id, title, sortOrder: i + 1 })));
+    }
+    // A repeated request finds its own goal. Someone else's id finds nothing.
+    const [goal] = await tx.select().from(goals).where(and(eq(goals.id, input.id), eq(goals.userId, userId)));
+    if (!goal) throw new AppError("not_found", "This goal doesn’t exist.");
+    return goal;
+  });
+}
+```
+
+## 11. Security
+
+| Risk | Control |
+|---|---|
+| Reading or changing another user's data | `user_id` in every query, composite foreign keys, and a two-account test per endpoint |
+| Direct access through Supabase's public API | Row-level security on every table with no policies. The server connects as the table owner |
+| Cross-site requests | `Origin` must match `Host` on every write. Session cookies are `SameSite=Lax` |
+| Open redirect after sign-in | The callback accepts only paths on our own site |
+| Script injection | React escaping, no `dangerouslySetInnerHTML`, and a content security policy that blocks scripts from other sites |
+| SQL injection | Drizzle parameters. `sql.raw` is not used |
+| Too many requests | One Vercel firewall rate limit rule on `/api`, by IP address |
+| Personal data in logs | Log request id, route, status, duration and error name. Never bodies, titles, notes, emails or tokens |
+| Leaked secrets | The repository is public. Secrets exist only in Vercel and `.env.local`. GitHub secret scanning and push protection are on |
+
+The specification's starting limit of 120 requests a minute is per user. [Vercel's free plan](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting) allows one rule and counts by IP address, so the limit applies per IP until we upgrade.
+
+Response headers are set in `next.config.ts`: `Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `frame-ancestors 'none'` within the policy.
+
+## 12. Testing
+
+| Level | Tool | Scope |
+|---|---|---|
+| Rules | Vitest | Every function, with the specification's examples and edge cases |
+| Services | Vitest and PGlite | Real SQL and migrations, a new database per test file |
+| Concurrency | Vitest and PostgreSQL | Simultaneous requests. PGlite has one connection and cannot test this |
+| Routes | Vitest | Origin, session, validation and error format |
+| Journeys | Playwright | Journeys 6.1 to 6.5 at 360 px, with a test user in the development project |
+
+Test database:
+
+```ts
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
+import * as schema from "../src/server/schema";
+
+export async function testDb() {
+  const db = drizzle(new PGlite(), { schema });
+  await migrate(db, { migrationsFolder: "./drizzle" });
+  return db;
+}
+```
+
+`server-only` throws outside Next.js, so `vitest.config.ts` replaces it with an empty file and sets the `@` alias:
+
+```ts
+import { defineConfig } from "vitest/config";
+import { fileURLToPath } from "node:url";
+export default defineConfig({ resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)), "server-only": fileURLToPath(new URL("./tests/stubs/empty.ts", import.meta.url)) } } });
+```
+
+Every endpoint needs at least these tests: success, repeated request, another user's id, and each error code it can return.
+
+## 13. Environments and deployment
+
+| | Local | Preview | Production |
 |---|---|---|---|
-| Made by | `npm run dev` | Vercel, for every pull request | Merging to `main` |
+| Trigger | `npm run dev` | Pull request | Merge to `main` |
 | Supabase project | `daylo-dev` | `daylo-dev` | `daylo` |
-| Data | Made up | Made up | Real |
+| Data | Test | Test | Real |
 
-A preview is a private link to your change, so you can try it on your phone before merging. GitHub Actions runs `npm run check` on every pull request. Red means we do not merge.
+| Variable | Secret | Use |
+|---|---|---|
+| `NEXT_PUBLIC_SUPABASE_URL` | No | Supabase project address |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | No | Sign-in from the browser |
+| `DATABASE_URL` | Yes | Transaction pooler |
+| `MIGRATION_DATABASE_URL` | Yes | Session pooler |
+| `SUPABASE_SECRET_KEY` | Yes | Deleting sign-in accounts |
+| `CRON_SECRET` | Yes | Calling `/api/cron/daily` |
 
-### Settings
+Next.js puts every `NEXT_PUBLIC_` variable in the browser bundle, so no secret may use that prefix.
 
-| Name | Secret? |
+```json
+{
+  "dev": "next dev",
+  "build": "next build",
+  "vercel-build": "if [ \"$VERCEL_ENV\" = production ]; then npm run db:migrate; fi && next build",
+  "check": "eslint && tsc --noEmit && vitest run",
+  "test:e2e": "playwright test",
+  "db:generate": "drizzle-kit generate",
+  "db:migrate": "drizzle-kit migrate"
+}
+```
+
+**CI:** each pull request runs `npm run check` with a PostgreSQL service, then `npm run build` and Playwright. `main` is protected and requires these checks. Previews are for our own branches only.
+
+**Rollback:** redeploy the previous version in Vercel. Migrations stay in place, which works because each supports the previous code.
+
+**Supabase redirect addresses:** the exact production callback, `http://localhost:3000/**`, and the Vercel preview pattern on `daylo-dev` only.
+
+**Dependency note:** `create-next-app` installs `@types/node` 20, which conflicts with Vitest 5. Install `@types/node@24` first.
+
+### Free plan limits
+
+| Limit | Handling |
 |---|---|
-| `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | No |
-| `DATABASE_URL`, `MIGRATION_DATABASE_URL` | **Yes** |
-| `SUPABASE_SECRET_KEY`, only for deleting accounts | **Yes** |
-| `CRON_SECRET`, so only Vercel can start the daily job | **Yes** |
+| [Vercel's free plan](https://vercel.com/docs/limits/fair-use-guidelines) is for non-commercial use | Upgrade before charging users |
+| [Cron jobs](https://vercel.com/docs/cron-jobs/usage-and-pricing) run at most once a day | One daily job |
+| [Supabase](https://supabase.com/pricing) pauses inactive free projects after a week | The daily job queries production. Confirm during beta that this prevents pausing |
+| Supabase's free plan has no backups | Own daily backup (section 14) |
 
-### Free limits that matter
+## 14. Background work
 
-| Limit | What we do |
-|---|---|
-| Vercel's free plan is for non-commercial use [[3]](#sources) | Fine for learning and a portfolio. Upgrade before charging anyone |
-| Free scheduled jobs run once a day [[4]](#sources) | One daily job does all the clean-up. An interrupted account deletion continues the next day. The account is already locked by then |
-| Supabase pauses a free project after a week without activity [[5]](#sources) | The daily job uses the live database, which should count. We confirm that it does. `daylo-dev` may pause, and can be restored from the dashboard |
-| No backups on Supabase's free plan [[5]](#sources) | A daily backup, encrypted and stored somewhere private. **Never in this repository or its Actions files, because it is public** |
-| Supabase's built-in email sends about 2 messages an hour, and only to your own team [[6]](#sources) | Start with Google sign-in, which needs no email. Add email sign-up later with an outside email service |
+### Daily job
 
-### Knowing when it breaks
+Vercel calls `GET /api/cron/daily` with `Authorization: Bearer CRON_SECRET`. The job can be repeated safely:
 
-Logs hold a request id, the address, the result and the time taken. **Never** titles, notes, emails or keys. A health address checks the database, and a free uptime service calls it.
+1. Erase day tasks removed more than 30 days ago.
+2. Continue unfinished account deletions.
+3. Erase deletion records verified more than 30 days ago.
 
-## 14. How we work together
+### Account deletion
 
-You want to deliver fast **and** understand every line. So we save time on setup, never on understanding.
+| Step | Action | Recorded in |
+|---|---|---|
+| 1 | Check that the user signed in within the last 10 minutes. Otherwise ask them to sign in again | – |
+| 2 | Insert into `account_deletions`. From here every request gets `account_closing` | `requested_at` |
+| 3 | Sign out everywhere | `sessions_ended_at` |
+| 4 | Delete the profile. All other data goes with it | `data_erased_at` |
+| 5 | Delete the Supabase Auth user with the secret key | `login_deleted_at` |
+| 6 | Check that both are gone | `verified_at` |
 
-| Part | Who writes it |
-|---|---|
-| Rules, service functions, important queries | **You.** I give hints first, and the answer only if you ask |
-| Project setup, configuration, styling, repeated patterns | **Me.** I explain what each part does and why |
-| The first of anything new | **Together**, slowly |
-| The second and third of the same thing | **You**, and I review |
+The request tries all steps. If one fails, the daily job continues from the first empty column. Without the user's session, the job skips step 3, because step 5 removes the login anyway.
 
-For each piece:
+### Backup
 
-1. I explain the problem. You say how you would solve it.
-2. We write a failing test from the rule.
-3. We write the code and review each other's part.
-4. You explain it back, then you merge.
+A scheduled workflow in a **separate private repository** runs `pg_dump` daily through the session pooler, encrypts the file, and keeps it for 30 days. The decryption key is stored outside GitHub. Restoring into an empty project is tested before launch. This limits data loss to one day. The privacy policy states that deleted data remains in backups for up to 30 days.
 
-**Git:** `main` always works. Each piece gets a small branch and a pull request, about 200 lines or fewer where possible. Commit messages say what and why, such as `Count usable days without dates already done (P6)`.
+### Monitoring
 
-**A piece is finished when**
+An uptime service calls `/api/health` every 5 minutes. Failed backups and failed cron runs send an email.
 
-- [ ] its rule has a test, and `npm run check` passes
-- [ ] you can explain it without looking
-- [ ] errors and empty cases are handled
-- [ ] a query on user data is limited to that user, with a two-account test
-- [ ] it works on your phone, in the preview
+## 15. Implementation plan
 
-## 15. Build plan
+We build in vertical slices. Each slice goes from the database to the screen, is deployed, and works on a phone before the next one starts.
 
-Each step ends with something you can open and try. The site is online from step 0, so going live is never one big scary day.
+Order of work within a slice:
 
-| Step | We build | TypeScript and other ideas you learn | Done when |
-|---|---|---|---|
-| **0** | Project, checks, first deployment | How the project fits together, strict mode | A page with the Daylo logo opens on your phone |
-| **1** | All rules: percent, shades, usable days, spare days, pace, status, dates | Functions, unions, `null`, tests first | The examples in specification section 11 pass |
-| **2** | Google sign-in and profile | Async code, cookies, Zod, Drizzle, first table | Test 1; only signed-in people get in |
-| **3** | My Day with personal tasks | Full path from tap to database, TanStack Query, typed errors | Tests 2–12, 29, 46, 53–55, 57. **You can use it daily** |
-| **4** | Goals: create, edit, pause, finish, archive | Forms, longer transactions, shared rules on both sides | Tests 13–18, 47, 51, 56, 58–62 |
-| **5** | **Mark today**, goals in a day, progress, celebration | Locks, on conflict, two requests at once | Tests 19–28, 30–35, 48–50, 63–72. **Share it with a few friends** |
-| **6** | Calendar and Stats | Grouped queries, accessible grids | Tests 36–45 |
-| **7** | Settings, export, account deletion, home-screen install, backup | Work that can stop halfway and continue | Tests 52, 74 |
-| **8** | Launch check: phones, accessibility, speed, restoring a backup | How to judge "ready" | Tests 1–74 pass, including the full two-account check (73). **Launch** |
-| **9** | Add past days | A large change that is all or nothing | Tests 75–77 |
+1. Migration, if needed
+2. Rule and its tests
+3. Zod schema and types
+4. Service and its tests
+5. Route and its tests, including the second account
+6. Query hook and components
+7. Check on a phone in the preview deployment, then merge
 
-From step 3 on, every new route gets its two-account test straight away.
+| Step | Deliverable | Specification tests |
+|---|---|---|
+| **0. Foundation** | Next.js project, ESLint rules, Vitest, CI, Supabase projects, Vercel deployment, design tokens, tab bar | – |
+| **1. Rules** | All functions in section 5 | Calculations in 5, 11, 13 |
+| **2. Sign-in** | `profiles` and `account_deletions`, Google sign-in, proxy, `route()`, `/me`, setup screen | 1 |
+| **3. My Day** | `goals`, `goal_tasks` and `day_tasks`; personal tasks: add, edit, check, reorder, move, copy, remove, Undo, carry forward | 2–12, 29, 46, 53–55, 57 |
+| **4. Goals** | `goal_changes`, `goal_milestones`; list, form, detail, edit, actions, goal tasks | 13–18, 47, 51, 56, 58–62 |
+| **5. Goals in a day** | Select and deselect, Mark today, progress, celebration, planned tasks when closing a goal | 19–28, 30–35, 48–50, 63–72 |
+| **6. Calendar and Stats** | Month and year views, day panel, Stats | 36–45 |
+| **7. Account** | Settings, export, account deletion, daily job, backup, manifest and install | 52, 74 |
+| **8. Launch** | Security headers, rate limit, accessibility, performance, restore test, privacy and terms | All of 1–74, including 73 |
+| **9. Past days** | Add many past dates to a goal | 75–77 |
 
-**Before friends use it in step 5**, the backup from step 7 must already run, and there must be a way to delete an account, even if we do it by hand. Their data is real.
+Real users are invited only after step 7. Step 9 may follow launch.
 
-**If you need to launch sooner**, the year calendar and Stats can follow later. Sign-in, privacy, backup and account deletion cannot.
+**Definition of done for each slice**
 
-## 16. Questions for you
-
-Think about each one before reading my suggestion. In an interview you would be asked why, not what.
-
-| # | Question | My suggestion | Needed by |
-|---|---|---|---|
-| 1 | Will this repository stay public? | Yes, it helps your portfolio. The rules about secrets then matter even more | Step 0 |
-| 2 | How much React have you used: a little, or real projects? | If a little, I explain more in steps 2 and 3 | Step 0 |
-| 3 | Launch with Google sign-in only? | Yes. It avoids paying for or setting up an email service | Step 2 |
-
-## 17. Words used here
-
-| Word | Meaning |
-|---|---|
-| **Route** | Server code for one address, such as `/api/goals` |
-| **Schema** | A description of data: a table in Drizzle, or an input in Zod |
-| **Migration** | A numbered file that changes the database structure |
-| **Transaction** | Several changes saved together, or not at all |
-| **Optimistic update** | Showing the result before the server confirms it |
-| **Union** | A type with a fixed list of choices |
-| **Pooler** | Shares a few database connections between many functions |
-| **Preview** | A private copy of the site for one pull request |
-
-## Sources
-
-1. [Supabase: Disabling prepared statements](https://supabase.com/docs/guides/troubleshooting/disabling-prepared-statements-qL8lEL) and [Drizzle: Connect to Supabase](https://orm.drizzle.team/docs/connect-supabase)
-2. [Supabase: Server-side sign-in with Next.js](https://supabase.com/docs/guides/auth/server-side/nextjs) and its [advanced guide](https://supabase.com/docs/guides/auth/server-side/advanced-guide)
-3. [Vercel: Fair use guidelines](https://vercel.com/docs/limits/fair-use-guidelines)
-4. [Vercel: Cron usage and pricing](https://vercel.com/docs/cron-jobs/usage-and-pricing)
-5. [Supabase: Pricing](https://supabase.com/pricing)
-6. [Supabase: Auth rate limits](https://supabase.com/docs/guides/auth/rate-limits) and [custom SMTP](https://supabase.com/docs/guides/auth/auth-smtp)
+- `npm run check` passes in CI.
+- Its specification tests are automated or, for visual ones, checked by hand.
+- Loading, empty and error states exist.
+- It works at 360 px, by keyboard and with a screen reader.
