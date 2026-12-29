@@ -1,5 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import { signIn } from "./sign-in";
+
+test.beforeEach(({ page }) => signIn(page));
 
 const TABS = [
   { label: "My Day", path: "/", heading: "Today" },
@@ -32,16 +35,19 @@ test("the bar is at the bottom, and a sidebar on desktop", async ({ page }, { pr
     expect(box.y).toBeGreaterThan(height / 2);
     expect(box.x + box.width / 2).toBeCloseTo(width / 2, 0);
     await expect(nav.getByRole("link", { name: "Settings" })).toBeHidden();
+    await page.getByRole("link", { name: "Settings" }).click(); // the avatar
+    await expect(page).toHaveURL("/settings");
   }
 });
 
 for (const path of ["/", "/goals", "/calendar", "/stats", "/settings", "/nowhere"]) {
   test(`${path} is accessible and fits the screen`, async ({ page }) => {
     await page.goto(path);
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    for (const link of await page.getByRole("link").all()) {
-      const box = (await link.boundingBox())!;
+    for (const target of await page.getByRole("link").or(page.getByRole("button")).all()) {
+      const box = (await target.boundingBox())!;
       expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
     }
   });

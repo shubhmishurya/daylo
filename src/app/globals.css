@@ -62,3 +62,12 @@
     }
   }
 }
+
+@utility appear-late {
+  animation: appear 0s 0.3s both;
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}

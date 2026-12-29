@@ -11,8 +11,10 @@ Needs Node.js 26 (`nvm use`).
 
 ```sh
 npm install
+cp .env.example .env.local   # once, then fill it in
+npm run db:migrate
 npm run dev        # http://localhost:3000
 npm run check      # lint, types and tests
 npx playwright install chromium   # once, before the browser tests
-npm run build && npm run test:e2e
+npm run test:e2e  # builds the app and tests it with stand-ins for Supabase and Google
 ```

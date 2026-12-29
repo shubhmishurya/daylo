@@ -426,13 +426,14 @@ export function daysInclusive(from: string, to: string): number {
 Every signed-in route uses `route()`. It checks the origin and session, and turns errors into JSON:
 
 ```ts
-import { requireUser, type User } from "./auth";
+import "server-only";
+import { requireLogin, requireUser, type User } from "./auth";
 import { AppError, toResponse } from "./errors";
 
 type Context<P> = { params: Promise<P> };
-type Handler<P> = (input: { request: Request; user: User; params: P }) => Promise<unknown>;
+type Input<P> = { request: Request; params: P };
 
-export function assertSameOrigin(request: Request) {
+function assertSameOrigin(request: Request) {
   if (request.method === "GET") return;
   const origin = request.headers.get("origin");
   if (!origin || !URL.canParse(origin) || new URL(origin).host !== request.headers.get("host")) {
@@ -441,22 +442,34 @@ export function assertSameOrigin(request: Request) {
 }
 
 export async function readJson(request: Request): Promise<unknown> {
-  try { return await request.json(); }
-  catch { throw new AppError("invalid_field", "The request is not valid JSON."); }
+  try {
+    return await request.json();
+  } catch {
+    throw new AppError("invalid_field", "The request is not valid JSON.");
+  }
 }
 
-/** Every signed-in route goes through here: origin, session, errors, JSON. */
-export function route<P = object>(handler: Handler<P>) {
+function handle<P, Who>(identify: () => Promise<Who>, handler: (input: Input<P>, who: Who) => Promise<unknown>) {
   return async (request: Request, context: Context<P>): Promise<Response> => {
     try {
       assertSameOrigin(request);
-      const user = await requireUser();
-      const result = await handler({ request, user, params: await context.params });
+      const who = await identify();
+      const result = await handler({ request, params: await context.params }, who);
       return Response.json(result ?? null, { headers: { "Cache-Control": "private, no-store" } });
     } catch (error) {
       return toResponse(error);
     }
   };
+}
+
+/** Every signed-in route goes through here: origin, session, errors, JSON. */
+export function route<P = object>(handler: (input: Input<P> & { user: User }) => Promise<unknown>) {
+  return handle<P, User>(requireUser, (input, user) => handler({ ...input, user }));
+}
+
+/** The same, for someone who has signed in but has no profile yet. Only PUT /api/me. */
+export function loginRoute<P = object>(handler: (input: Input<P> & { userId: string }) => Promise<unknown>) {
+  return handle<P, string>(requireLogin, (input, userId) => handler({ ...input, userId }));
 }
 ```
 
@@ -474,7 +487,7 @@ const paramsSchema = z.object({ date: daySchema, goalId: z.uuid() });
 export const PUT = route<{ date: string; goalId: string }>(async ({ request, user, params }) => {
   const { date, goalId } = paramsSchema.parse(params);
   const input = setDoneSchema.parse(await readJson(request));
-  return setDone(db, user, date, goalId, input);
+  return setDone(db(), user, date, goalId, input);
 });
 ```
 
@@ -598,6 +611,7 @@ The insert into `goal_milestones` returns a row only the first time, so exactly 
 ### Errors
 
 ```ts
+import "server-only";
 import { z } from "zod";
 
 const STATUS = {
@@ -615,6 +629,8 @@ export class AppError extends Error {
   }
 }
 
+const NO_STORE = { "Cache-Control": "private, no-store" };
+
 export function toResponse(error: unknown): Response {
   if (error instanceof z.ZodError) {
     const [issue] = error.issues;
@@ -622,12 +638,16 @@ export function toResponse(error: unknown): Response {
   }
   if (error instanceof AppError) {
     const { code, message, details } = error;
-    return Response.json({ error: { code, message, ...details } }, { status: STATUS[code] });
+    return Response.json({ error: { code, message, ...details } }, { status: STATUS[code], headers: NO_STORE });
   }
   const requestId = crypto.randomUUID();
-  // Database errors can contain titles and notes, so only the name is logged.
-  console.error({ requestId, error: error instanceof Error ? error.name : "unknown" });
-  return Response.json({ error: { code: "server_error", message: "Something went wrong.", requestId } }, { status: 500 });
+  // Database errors can contain titles and notes, so only the names and codes are logged.
+  const cause = error instanceof Error ? (error.cause as { code?: unknown } | undefined) : undefined;
+  console.error({ requestId, error: error instanceof Error ? error.name : "unknown", code: cause?.code });
+  return Response.json(
+    { error: { code: "server_error", message: "Something went wrong.", requestId } },
+    { status: 500, headers: NO_STORE },
+  );
 }
 ```
 
@@ -638,16 +658,27 @@ import "server-only";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import { Pool } from "pg";
+import { connection } from "./connection";
 import * as schema from "./schema";
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3, idleTimeoutMillis: 10_000 });
 
 /** Services accept this type, so tests can pass a PGlite database. */
 export type Db = PgDatabase<PgQueryResultHKT, typeof schema>;
-export const db: Db = drizzle(pool, { schema });
+
+let database: Db | undefined;
+
+/** Connects on first use, so a build needs no database. */
+export function db(): Db {
+  if (!database) {
+    const pool = new Pool({ ...connection(process.env.DATABASE_URL), max: 3, idleTimeoutMillis: 10_000 });
+    // Without this, a dropped idle connection would stop the whole process.
+    pool.on("error", (error) => console.error({ error: error.name }));
+    database = drizzle(pool, { schema });
+  }
+  return database;
+}
 ```
 
-`DATABASE_URL` is the Supabase transaction pooler (port 6543), which suits short-lived functions. It does not support named prepared statements, and `pg` uses them only when a query is given a name. Migrations and backups use the session pooler (port 5432).
+`DATABASE_URL` is the Supabase transaction pooler (port 6543), which suits short-lived functions. It does not support named prepared statements, and `pg` uses them only when a query is given a name. Migrations and backups use the session pooler (port 5432). `src/server/connection.ts` turns the address into settings and checks the server against Supabase's root certificate, so every connection is encrypted and verified.
 
 ## 7. API
 
@@ -778,15 +809,20 @@ function safeNext(url: URL): URL {
   return target.origin === url.origin ? target : home;
 }
 
+function redirect(url: URL) {
+  // The reply sets the session cookie, so no cache may keep it.
+  return NextResponse.redirect(url, { headers: { "Cache-Control": "private, no-store" } });
+}
+
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
   if (code) {
     const supabase = await supabaseServer();
     const { error } = await supabase.auth.exchangeCodeForSession(code);
-    if (!error) return NextResponse.redirect(safeNext(url));
+    if (!error) return redirect(safeNext(url));
   }
-  return NextResponse.redirect(new URL("/signin?error=1", url.origin));
+  return redirect(new URL("/signin?error=1", url.origin));
 }
 ```
 
@@ -796,6 +832,9 @@ export async function GET(request: Request) {
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
+const OPEN = ["/signin", "/auth/", "/privacy", "/terms", "/api/"];
+
+/** Renews the session and sends signed-out visitors to /signin. API routes answer 401 themselves. */
 export async function proxy(request: NextRequest) {
   let response = NextResponse.next({ request });
   const supabase = createServerClient(
@@ -804,33 +843,36 @@ export async function proxy(request: NextRequest) {
     {
       cookies: {
         getAll: () => request.cookies.getAll(),
-        setAll: (items) => {
+        setAll: (items, headers) => {
           items.forEach(({ name, value }) => request.cookies.set(name, value));
           response = NextResponse.next({ request });
           items.forEach(({ name, value, options }) => response.cookies.set(name, value, options));
+          // Stops caches from giving one person's session to another.
+          Object.entries(headers).forEach(([name, value]) => response.headers.set(name, value));
         },
       },
     },
   );
   const { data } = await supabase.auth.getClaims(); // also renews an expiring session
   const { pathname, search } = request.nextUrl;
-  const open = ["/signin", "/auth/", "/privacy", "/terms", "/api/"].some((p) => pathname.startsWith(p));
-  if (!data && !open) {
-    const url = new URL("/signin", request.url);
-    url.searchParams.set("next", pathname + search);
-    return NextResponse.redirect(url);
-  }
-  return response;
+  if (data || OPEN.some((path) => pathname.startsWith(path))) return response;
+
+  const url = new URL("/signin", request.url);
+  if (pathname !== "/") url.searchParams.set("next", pathname + search);
+  const redirect = NextResponse.redirect(url, { headers: { "Cache-Control": "private, no-store" } });
+  response.cookies.getAll().forEach((cookie) => redirect.cookies.set(cookie)); // clears a dead session
+  return redirect;
 }
 
 export const config = {
-  matcher: ["/((?!_next/|icons/|manifest.webmanifest|favicon.ico).*)"],
+  matcher: ["/((?!_next/|icons/|icon.svg|manifest.webmanifest|favicon.ico).*)"],
 };
 ```
 
 The proxy is a convenience, not the protection. Every route checks the session itself:
 
 ```ts
+import "server-only";
 import { eq } from "drizzle-orm";
 import { db } from "./db";
 import { AppError } from "./errors";
@@ -844,14 +886,14 @@ export async function requireLogin(): Promise<string> {
   const supabase = await supabaseServer();
   const { data } = await supabase.auth.getClaims(); // checks the signature and expiry
   if (!data?.claims.sub) throw new AppError("not_signed_in", "Please sign in.");
-  const [closing] = await db.select().from(accountDeletions).where(eq(accountDeletions.userId, data.claims.sub));
+  const [closing] = await db().select().from(accountDeletions).where(eq(accountDeletions.userId, data.claims.sub));
   if (closing) throw new AppError("account_closing", "This account is being deleted.");
   return data.claims.sub;
 }
 
 export async function requireUser(): Promise<User> {
   const id = await requireLogin();
-  const [user] = await db.select({ id: profiles.id, timezone: profiles.timezone }).from(profiles).where(eq(profiles.id, id));
+  const [user] = await db().select({ id: profiles.id, timezone: profiles.timezone }).from(profiles).where(eq(profiles.id, id));
   if (!user) throw new AppError("profile_missing", "Finish setting up your profile.");
   return user;
 }
@@ -859,7 +901,8 @@ export async function requireUser(): Promise<User> {
 
 - `getClaims()` verifies the token's signature. `getSession()` does not, so it is never used on the server.
 - The Supabase project uses asymmetric JWT signing keys, so verification needs no network call.
-- `PUT /me` uses `requireLogin` because no profile exists yet. All other routes use `requireUser`.
+- `PUT /me` uses `loginRoute()`, which needs only a login, because no profile exists yet. All other routes use `route()`.
+- When a session is renewed, `@supabase/ssr` also passes headers that forbid caching. The proxy must copy them, or a cache could give one person's session to another.
 
 ## 9. Frontend
 
@@ -1025,7 +1068,7 @@ Response headers are set in `next.config.ts`: `Content-Security-Policy`, `Strict
 | Services | Vitest and PGlite | Real SQL and migrations, a new database per test file |
 | Concurrency | Vitest and PostgreSQL | Simultaneous requests. PGlite has one connection and cannot test this |
 | Routes | Vitest | Origin, session, validation and error format |
-| Journeys | Playwright | Journeys 6.1 to 6.5 at 360 px, with a test user in the test database |
+| Journeys | Playwright | Journeys 6.1 to 6.5 at 360 px. `tests/e2e/services.mts` stands in for Supabase Auth, Google and PostgreSQL, so no keys are needed |
 
 Test database:
 
@@ -1065,7 +1108,7 @@ There is one hosted Supabase project, `daylo`. It holds only test data until ste
 **Before the first user is invited:**
 
 1. Delete all test data and test sign-in accounts from `daylo`.
-2. Move development and tests to a local Supabase, run in Docker with the Supabase CLI. CI starts its own.
+2. Move development and tests to a local Supabase, run in Docker with the Supabase CLI. CI needs none, because its tests use stand-ins.
 3. Replace the database password and secret key, and store the new ones only in Vercel's production settings.
 4. Remove the localhost and preview redirect addresses from `daylo`.
 
@@ -1097,13 +1140,13 @@ Next.js puts every `NEXT_PUBLIC_` variable in the browser bundle, so no secret m
 }
 ```
 
-**CI:** each pull request runs `npm run check` with a PostgreSQL service, then `npm run build` and Playwright. `main` is protected and requires these checks. Previews are for our own branches only.
+**CI:** each pull request runs `npm run check` with a PostgreSQL service, and Playwright, which builds the app itself. `main` is protected and requires these checks. Previews are for our own branches only.
 
 **Rollback:** redeploy the previous version in Vercel. Migrations stay in place, which works because each supports the previous code.
 
-**Supabase redirect addresses:** the exact production callback, `http://localhost:3000/**`, and the Vercel preview pattern. The last two are removed before users are invited.
+**Supabase redirect addresses:** the production callback `https://dayloo.vercel.app/auth/callback**` (the ending allows `?next=`), `http://localhost:3000/**`, and the Vercel preview pattern. The last two are removed before users are invited.
 
-**Dependency note:** `create-next-app` installs `@types/node` 20, which conflicts with Vitest 5. Install `@types/node@24` first.
+**Dependency note:** `create-next-app` installs `@types/node` 20, which conflicts with Vitest 5. Install `@types/node@24` first. `package.json` overrides an old `esbuild` inside `drizzle-kit` that does not run on current macOS.
 
 ### Free plan limits
 

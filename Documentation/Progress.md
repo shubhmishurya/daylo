@@ -10,11 +10,11 @@ Read this first in a new session, or run `/daylo`. To save progress: move finish
 - **In progress:** step 2, sign-in
   - [x] Tables, migration, database connection
   - [x] `/api/me`, session checks, proxy, sign-in callback, with tests
-  - [ ] Sign-in page, setup screen, avatar, sign out
-  - [ ] Browser test of the whole journey, with a stand-in for Google
-  - [ ] CI and `vercel-build`
+  - [x] Sign-in page, setup screen, avatar, sign out
+  - [x] Browser test of the whole journey, with a stand-in for Google
+  - [x] CI and `vercel-build`
   - [ ] Real Google and Supabase settings, then try it on the live site
-- **Next:** the first open item above
+- **Next:** the user fills in `.env.local` (see Blockers). Then: check that Supabase signs tokens with asymmetric keys, run `npm run db:migrate`, try sign-in on localhost, add the same settings to Vercel, and only then merge. **Merging before Vercel has the settings breaks the live site**
 
 ## Done
 
@@ -37,8 +37,8 @@ Details of each step are in section 15 of the technical design.
 
 Small things to remember:
 
-- [ ] Step 2: link Settings from the round avatar on phones. Only desktop has a link now
-- [ ] Step 2: add the database packages, `vercel-build` with migrations, and a PostgreSQL service in CI
+- [ ] Step 3: add a PostgreSQL service in CI for tests of simultaneous requests
+- [ ] Grey text on pale sage has too little contrast (4.38, needs 4.5). Use forest text there
 - [ ] Step 3: add shadcn/ui, and hide the bottom bar while the keyboard is open
 - [ ] Step 6: make the Calendar tab open `/calendar/{month}`
 - [ ] Before publishing: trademark check, because the name is close to Daylio
@@ -48,7 +48,8 @@ Small things to remember:
 Needed from the user for step 2. None of these go in the chat or the repository:
 
 - [ ] Google sign-in client (Google Cloud), added to the Supabase project `daylo`
-- [ ] Supabase address, publishable key and database address in `.env.local` and in Vercel
+- [ ] Redirect addresses in Supabase: `http://localhost:3000/**` and `https://dayloo.vercel.app/auth/callback**`
+- [ ] The four values from `.env.example`, in `.env.local` first and in Vercel after that
 
 ## Decisions
 
