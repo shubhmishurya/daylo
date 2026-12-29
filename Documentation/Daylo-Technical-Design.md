@@ -555,8 +555,8 @@ It updates before it inserts. A task already on the day can therefore be checked
 
 ```ts
 import { and, count, countDistinct, eq, gte, isNotNull, isNull, sql } from "drizzle-orm";
-import { percent } from "@/rules/day";
-import { daysInclusive } from "@/rules/dates";
+import { percent, shade } from "@/rules/day";
+import { daysToSpare, usableDays } from "@/rules/goal";
 import type { DayTotals, GoalTotals } from "@/shared/schemas";
 import type { Db } from "./db";
 import { dayTasks, goalMilestones, goals } from "./schema";
@@ -566,7 +566,7 @@ export async function dayTotals(db: Db, userId: string, date: string): Promise<D
     .select({ done: count(dayTasks.completedAt), planned: count() })
     .from(dayTasks)
     .where(and(eq(dayTasks.userId, userId), eq(dayTasks.localDate, date), isNull(dayTasks.deletedAt)));
-  return { date, ...row, percent: percent(row.done, row.planned), shade: 0 };
+  return { date, ...row, percent: percent(row.done, row.planned), shade: shade(row.done, row.planned) };
 }
 
 export async function goalTotals(db: Db, goal: typeof goals.$inferSelect, today: string): Promise<GoalTotals> {
@@ -581,23 +581,19 @@ export async function goalTotals(db: Db, goal: typeof goals.$inferSelect, today:
       isNotNull(dayTasks.completedAt), isNull(dayTasks.deletedAt),
     ));
   const target = goal.targetActiveDays;
-  const from = today > goal.startDate ? today : goal.startDate;
-  const usable = Math.max(0, daysInclusive(from, goal.endDate) - row.counted);
   const targetReached = row.activeDays >= target;
   const reached = targetReached
     ? await db.insert(goalMilestones).values({ goalId: goal.id, target }).onConflictDoNothing().returning()
     : [];
   return {
     id: goal.id, activeDays: row.activeDays, target,
-    daysToSpare: usable - Math.max(0, target - row.activeDays),
+    daysToSpare: daysToSpare(target, row.activeDays, usableDays(goal, today, row.counted)),
     targetReached, celebrate: reached.length === 1,
   };
 }
 ```
 
 The insert into `goal_milestones` returns a row only the first time, so exactly one response has `celebrate: true`. When an edit lowers the target to a number already reached, the same row is written without a celebration.
-
-`shade` and the days-to-spare calculation move to `rules` in step 1. The `shade: 0` above is a placeholder until then.
 
 ### Errors
 
