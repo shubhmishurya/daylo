@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+/* Design tokens: section 8 of the specification. Tailwind's own palette is
+   switched off, so only these names work. */
+@theme {
+  --color-*: initial;
+  --color-white: #ffffff;
+  --color-forest: #283a32;
+  --color-lime: #ddf5a0;
+  --color-sage: #adc6a6;
+  --color-deep-sage: #7a9482; /* logo only */
+  --color-green: #2c6b45;
+  --color-pale-sage: #e4ebd5;
+  --color-cream: #f5f4ec;
+  --color-muted: #5f6e66;
+  --color-error: #b3261e;
+
+  /* Share of a day's plan that is done (7.9). */
+  --color-shade-0: #e7e8de;
+  --color-shade-1: #cde8b0;
+  --color-shade-2: #9ccf8a;
+  --color-shade-3: #70b070;
+  --color-shade-4: #2c6b45;
+
+  --font-sans: var(--font-inter), system-ui, sans-serif;
+
+  --text-*: initial;
+  --text-small: 0.8125rem;
+  --text-body: 1rem;
+  --text-section: 1.0625rem;
+  --text-title: 2rem;
+  --text-number: 3.25rem;
+
+  --radius-*: initial;
+  --radius-card: 26px;
+  --radius-control: 17px;
+  --radius-field: 13px;
+  --radius-day: 11px;
+  --radius-year: 3px;
+}
+
+@layer base {
+  :root {
+    --focus: var(--color-forest); /* dark areas set this to lime */
+  }
+
+  body {
+    @apply bg-cream text-body text-forest antialiased;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}

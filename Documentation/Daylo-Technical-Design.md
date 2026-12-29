@@ -342,7 +342,7 @@ Lists of goals calculate active days for all goals in one grouped query, never o
 
 1. Change `schema.ts` and run `npm run db:generate`.
 2. Read the generated SQL and commit it.
-3. Run `npm run db:migrate` against the development project.
+3. Run `npm run db:migrate` against the test database (section 13).
 
 A migration that has reached `main` is never edited. Migrations run before the new code is live, so each must also work with the previous version. To remove a column, first deploy code that no longer uses it, then drop it in a later release.
 
@@ -862,7 +862,7 @@ export async function requireUser(): Promise<User> {
 ```
 
 - `getClaims()` verifies the token's signature. `getSession()` does not, so it is never used on the server.
-- The Supabase projects use asymmetric JWT signing keys, so verification needs no network call.
+- The Supabase project uses asymmetric JWT signing keys, so verification needs no network call.
 - `PUT /me` uses `requireLogin` because no profile exists yet. All other routes use `requireUser`.
 
 ## 9. Frontend
@@ -1029,7 +1029,7 @@ Response headers are set in `next.config.ts`: `Content-Security-Policy`, `Strict
 | Services | Vitest and PGlite | Real SQL and migrations, a new database per test file |
 | Concurrency | Vitest and PostgreSQL | Simultaneous requests. PGlite has one connection and cannot test this |
 | Routes | Vitest | Origin, session, validation and error format |
-| Journeys | Playwright | Journeys 6.1 to 6.5 at 360 px, with a test user in the development project |
+| Journeys | Playwright | Journeys 6.1 to 6.5 at 360 px, with a test user in the test database |
 
 Test database:
 
@@ -1061,8 +1061,19 @@ Every endpoint needs at least these tests: success, repeated request, another us
 | | Local | Preview | Production |
 |---|---|---|---|
 | Trigger | `npm run dev` | Pull request | Merge to `main` |
-| Supabase project | `daylo-dev` | `daylo-dev` | `daylo` |
-| Data | Test | Test | Real |
+| Database, steps 0 to 8 | `daylo` | `daylo` | `daylo` |
+| Database, once users are invited | Supabase on the developer's computer | None | `daylo` |
+
+There is one hosted Supabase project, `daylo`. It holds only test data until step 8 is finished.
+
+**Before the first user is invited:**
+
+1. Delete all test data and test sign-in accounts from `daylo`.
+2. Move development and tests to a local Supabase, run in Docker with the Supabase CLI. CI starts its own.
+3. Replace the database password and secret key, and store the new ones only in Vercel's production settings.
+4. Remove the localhost and preview redirect addresses from `daylo`.
+
+From then on, nothing except production connects to `daylo`. Previews have no database, so they show only pages that work without signing in. Phone checks use the local app over the home network.
 
 | Variable | Secret | Use |
 |---|---|---|
@@ -1080,7 +1091,10 @@ Next.js puts every `NEXT_PUBLIC_` variable in the browser bundle, so no secret m
   "dev": "next dev",
   "build": "next build",
   "vercel-build": "if [ \"$VERCEL_ENV\" = production ]; then npm run db:migrate; fi && next build",
-  "check": "eslint && tsc --noEmit && vitest run",
+  "lint": "eslint",
+  "typecheck": "next typegen && tsc --noEmit",
+  "test": "vitest run",
+  "check": "npm run lint && npm run typecheck && npm test",
   "test:e2e": "playwright test",
   "db:generate": "drizzle-kit generate",
   "db:migrate": "drizzle-kit migrate"
@@ -1091,7 +1105,7 @@ Next.js puts every `NEXT_PUBLIC_` variable in the browser bundle, so no secret m
 
 **Rollback:** redeploy the previous version in Vercel. Migrations stay in place, which works because each supports the previous code.
 
-**Supabase redirect addresses:** the exact production callback, `http://localhost:3000/**`, and the Vercel preview pattern on `daylo-dev` only.
+**Supabase redirect addresses:** the exact production callback, `http://localhost:3000/**`, and the Vercel preview pattern. The last two are removed before users are invited.
 
 **Dependency note:** `create-next-app` installs `@types/node` 20, which conflicts with Vitest 5. Install `@types/node@24` first.
 
@@ -1147,11 +1161,11 @@ Order of work within a slice:
 4. Service and its tests
 5. Route and its tests, including the second account
 6. Query hook and components
-7. Check on a phone in the preview deployment, then merge
+7. Check on a phone, then merge
 
 | Step | Deliverable | Specification tests |
 |---|---|---|
-| **0. Foundation** | Next.js project, ESLint rules, Vitest, CI, Supabase projects, Vercel deployment, design tokens, tab bar | – |
+| **0. Foundation** | Next.js project, ESLint rules, Vitest, CI, Supabase project, Vercel deployment, design tokens, tab bar | – |
 | **1. Rules** | All functions in section 5 | Calculations in 5, 11, 13 |
 | **2. Sign-in** | `profiles` and `account_deletions`, Google sign-in, proxy, `route()`, `/me`, setup screen | 1 |
 | **3. My Day** | `goals`, `goal_tasks` and `day_tasks`; personal tasks: add, edit, check, reorder, move, copy, remove, Undo, carry forward | 2–12, 29, 46, 53–55, 57 |
@@ -1159,7 +1173,7 @@ Order of work within a slice:
 | **5. Goals in a day** | Select and deselect, Mark today, progress, celebration, planned tasks when closing a goal | 19–28, 30–35, 48–50, 63–72 |
 | **6. Calendar and Stats** | Month and year views, day panel, Stats | 36–45 |
 | **7. Account** | Settings, export, account deletion, daily job, backup, manifest and install | 52, 74 |
-| **8. Launch** | Security headers, rate limit, accessibility, performance, restore test, privacy and terms | All of 1–74, including 73 |
+| **8. Launch** | Separate test database (section 13), security headers, rate limit, accessibility, performance, restore test, privacy and terms | All of 1–74, including 73 |
 | **9. Past days** | Add many past dates to a goal | 75–77 |
 
 Real users are invited only after step 8. Step 9 may follow launch.
