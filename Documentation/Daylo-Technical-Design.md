@@ -34,7 +34,7 @@ This document defines how Daylo is built. The [product specification](Daylo-Spec
 | Validation | Zod | 4.6 |
 | Database | PostgreSQL on Supabase | 15 or later |
 | Database access | Drizzle ORM, `pg` driver, Drizzle Kit | 0.45, 8.23, 0.31 |
-| Sign-in | Supabase Auth with `@supabase/ssr`, Google only at launch | 0.12 |
+| Sign-in | Supabase Auth with `@supabase/ssr`, Google only | 0.12 |
 | Tests | Vitest, PGlite, Playwright | 5.1, 0.6, 1.66 |
 | Hosting | Vercel | – |
 | CI | GitHub Actions | – |
@@ -103,7 +103,7 @@ sequenceDiagram
     S->>D: Update the day task, or insert it
     S->>D: Count the day and the goal
     S->>D: COMMIT
-    S-->>Q: ChangeResult
+    S-->>Q: SetDoneResult
     Q->>Q: On error restore the copy, then refetch
 ```
 
@@ -492,7 +492,7 @@ export const PUT = route<{ date: string; goalId: string }>(async ({ request, use
 import { and, asc, eq, isNull, max, sql } from "drizzle-orm";
 import { todayIn } from "@/rules/dates";
 import { canPlan } from "@/rules/goal";
-import type { ChangeResult, SetDone } from "@/shared/schemas";
+import type { SetDone, SetDoneResult } from "@/shared/schemas";
 import type { User } from "./auth";
 import type { Db } from "./db";
 import { AppError } from "./errors";
@@ -501,7 +501,7 @@ import { dayTasks, goals, goalTasks, profiles } from "./schema";
 
 export async function setDone(
   db: Db, user: User, date: string, goalId: string, input: SetDone, now = new Date(),
-): Promise<ChangeResult> {
+): Promise<SetDoneResult> {
   const today = todayIn(user.timezone, now);
   if (input.done && date > today) throw new AppError("future_day", "You can check this off when the day comes.");
 
@@ -525,8 +525,9 @@ export async function setDone(
     const updated = await tx.update(dayTasks)
       .set({ completedAt: input.done ? sql`coalesce(${dayTasks.completedAt}, ${now.toISOString()}::timestamptz)` : null })
       .where(onDay).returning({ id: dayTasks.id });
+    let taskId = updated[0]?.id ?? null;
 
-    if (updated.length === 0 && input.done) {
+    if (!taskId && input.done) {
       const task = tasks.find((t) => t.id === goalTaskId);
       if (!task) throw new AppError("not_found", "This task doesn’t exist.");
       if (!canPlan(goal, date, today)) throw new AppError("goal_not_selectable", "This goal can’t be added to this day.");
@@ -534,15 +535,16 @@ export async function setDone(
       if (planned >= 100) throw new AppError("limit_reached", "A day can have up to 100 tasks.", { freePlaces: 0 });
       const [last] = await tx.select({ sortOrder: max(dayTasks.sortOrder) }).from(dayTasks)
         .where(and(eq(dayTasks.userId, user.id), eq(dayTasks.localDate, date)));
-      await tx.insert(dayTasks).values({
+      const [added] = await tx.insert(dayTasks).values({
         userId: user.id, localDate: date, goalId: goal.id, goalTaskId: task.id,
         title: task.title, sortOrder: (last.sortOrder ?? 0) + 1, completedAt: now,
-      });
+      }).returning({ id: dayTasks.id });
+      taskId = added.id;
     }
     if (input.done && !goal.firstCompletedAt) {
       await tx.update(goals).set({ firstCompletedAt: now }).where(eq(goals.id, goal.id)); // L5
     }
-    return { days: [await dayTotals(tx, user.id, date)], goals: [await goalTotals(tx, goal, today)] };
+    return { days: [await dayTotals(tx, user.id, date)], goals: [await goalTotals(tx, goal, today)], taskId };
   });
 }
 ```
@@ -686,7 +688,7 @@ All paths start with `/api`. The user always comes from the session and never fr
 | `POST /days/{date}/carry-forward` | `ids[]` | `ChangeResult`, `added`, `skipped` |
 | `PUT /days/{date}/goals/{goalId}` | `goalTaskIds?` | `ChangeResult` |
 | `DELETE /days/{date}/goals/{goalId}` | – | `ChangeResult`, `removedTaskIds` |
-| `PUT /days/{date}/goals/{goalId}/done` | `done, goalTaskId?` | `ChangeResult` |
+| `PUT /days/{date}/goals/{goalId}/done` | `done, goalTaskId?` | `ChangeResult`, `taskId` |
 | `PATCH /day-tasks/{id}` | `done`, or changed text with `revision` | `ChangeResult` |
 | `DELETE /day-tasks/{id}` | – | `ChangeResult` |
 | `POST /day-tasks/{id}/move` | `date` | `ChangeResult` for both dates |
@@ -714,6 +716,9 @@ export type GoalTotals = {
 
 /** Returned by every change to a day. */
 export type ChangeResult = { days: DayTotals[]; goals: GoalTotals[] };
+
+/** taskId is the day task that was changed or added. null if there was nothing to unmark. */
+export type SetDoneResult = ChangeResult & { taskId: string | null };
 
 export type DayTask = {
   id: string; title: string; done: boolean;
@@ -755,7 +760,7 @@ Clients act on `code`, never on `message`.
 
 ## 8. Authentication
 
-Launch uses Google sign-in only. Email sign-up, passwords and `/reset-password` from the specification come later, because they need an email provider.
+Google is the only sign-in method. There is no separate sign-up page: `/signin` serves new and returning users.
 
 1. `/signin` calls `signInWithOAuth({ provider: "google" })` with `redirectTo` set to `/auth/callback`.
 2. Google returns to Supabase, which redirects to `/auth/callback?code=…`.
@@ -785,7 +790,7 @@ export async function GET(request: Request) {
     const { error } = await supabase.auth.exchangeCodeForSession(code);
     if (!error) return NextResponse.redirect(safeNext(url));
   }
-  return NextResponse.redirect(new URL("/sign-in?error=1", url.origin));
+  return NextResponse.redirect(new URL("/signin?error=1", url.origin));
 }
 ```
 
@@ -813,9 +818,9 @@ export async function proxy(request: NextRequest) {
   );
   const { data } = await supabase.auth.getClaims(); // also renews an expiring session
   const { pathname, search } = request.nextUrl;
-  const open = ["/sign-in", "/auth/", "/privacy", "/terms", "/api/"].some((p) => pathname.startsWith(p));
+  const open = ["/signin", "/auth/", "/privacy", "/terms", "/api/"].some((p) => pathname.startsWith(p));
   if (!data && !open) {
-    const url = new URL("/sign-in", request.url);
+    const url = new URL("/signin", request.url);
     url.searchParams.set("next", pathname + search);
     return NextResponse.redirect(url);
   }
@@ -914,7 +919,7 @@ Checking, marking, reordering and removing update the cache first. Forms wait fo
 "use client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import type { ChangeResult, DayTotals, GoalTotals } from "@/shared/schemas";
+import type { DayTotals, GoalTotals, SetDoneResult } from "@/shared/schemas";
 
 type DayView = DayTotals & { goals: (Pick<GoalTotals, "id" | "activeDays" | "target"> & { counted: boolean })[] };
 
@@ -925,7 +930,7 @@ export function useSetDone(date: string) {
     mutationKey: key,
     scope: { id: `day-${date}` }, // changes to one day are sent in order
     mutationFn: (v: { goalId: string; done: boolean; goalTaskId?: string }) =>
-      api<ChangeResult>("PUT", `/days/${date}/goals/${v.goalId}/done`, { done: v.done, goalTaskId: v.goalTaskId }),
+      api<SetDoneResult>("PUT", `/days/${date}/goals/${v.goalId}/done`, { done: v.done, goalTaskId: v.goalTaskId }),
     onMutate: async (v) => {
       await client.cancelQueries({ queryKey: key });
       const before = client.getQueryData<DayView>(key);
@@ -947,7 +952,7 @@ export function useSetDone(date: string) {
 - `scope` sends changes to one day in order, so check then uncheck cannot arrive reversed.
 - Only the last running change refetches, so an older response cannot undo a newer tap.
 - When the reply has `celebrate: true`, the component opens the celebration.
-- Undo uses the state before the tap. If marking added the task, Undo removes it. If the task was already there, Undo unchecks it (G6).
+- Undo uses the state before the tap. If marking added the task, Undo removes it with `DELETE /day-tasks/{taskId}`, using the `taskId` from the reply. If the task was already there, Undo unchecks it (G6).
 
 ### Components
 
@@ -1157,7 +1162,7 @@ Order of work within a slice:
 | **8. Launch** | Security headers, rate limit, accessibility, performance, restore test, privacy and terms | All of 1–74, including 73 |
 | **9. Past days** | Add many past dates to a goal | 75–77 |
 
-Real users are invited only after step 7. Step 9 may follow launch.
+Real users are invited only after step 8. Step 9 may follow launch.
 
 **Definition of done for each slice**
 
