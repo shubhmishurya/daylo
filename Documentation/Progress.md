@@ -14,7 +14,7 @@ Read this first in a new session, or run `/daylo`. To save progress: move finish
   - [x] Browser test of the whole journey, with a stand-in for Google
   - [x] CI and `vercel-build`
   - [ ] Real Google and Supabase settings, then try it on the live site
-- **Next:** the user fills in `.env.local` (see Blockers). Then: check that Supabase signs tokens with asymmetric keys, run `npm run db:migrate`, try sign-in on localhost, add the same settings to Vercel, and only then merge. **Merging before Vercel has the settings breaks the live site**
+- **Next:** the user tries real sign-in on localhost. Then: add the four values to Vercel, and only then merge. **Merging before Vercel has the settings breaks the live site**
 
 ## Done
 
@@ -45,11 +45,11 @@ Small things to remember:
 
 ## Blockers
 
-Needed from the user for step 2. None of these go in the chat or the repository:
+Needed from the user. Never in the chat or the repository:
 
-- [ ] Google sign-in client (Google Cloud), added to the Supabase project `daylo`
-- [ ] Redirect addresses in Supabase: `http://localhost:3000/**` and `https://dayloo.vercel.app/auth/callback**`
-- [ ] The four values from `.env.example`, in `.env.local` first and in Vercel after that
+- [x] Google sign-in client and `.env.local`. The tables exist in the Supabase project `daylo`
+- [ ] Try real sign-in on http://localhost:3000
+- [ ] The same four values in Vercel
 
 ## Decisions
 
