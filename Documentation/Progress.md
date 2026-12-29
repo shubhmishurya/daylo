@@ -6,9 +6,15 @@ Read this first in a new session, or run `/daylo`. To save progress: move finish
 
 ## Now
 
-- **Branch:** `step-1-rules`, not pushed or merged yet
-- **In progress:** nothing half-finished
-- **Next:** push and merge `step-1-rules` (ask first), then start step 2
+- **Branch:** `step-2-sign-in`
+- **In progress:** step 2, sign-in
+  - [x] Tables, migration, database connection
+  - [x] `/api/me`, session checks, proxy, sign-in callback, with tests
+  - [ ] Sign-in page, setup screen, avatar, sign out
+  - [ ] Browser test of the whole journey, with a stand-in for Google
+  - [ ] CI and `vercel-build`
+  - [ ] Real Google and Supabase settings, then try it on the live site
+- **Next:** the first open item above
 
 ## Done
 
